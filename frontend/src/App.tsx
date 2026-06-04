@@ -237,16 +237,6 @@ function App() {
     }
   });
 
-  // Automatically scroll console to bottom when logs update
-  createEffect(() => {
-    logs();
-    setTimeout(() => {
-      if (logContainer && !userScrolledUp) {
-        logContainer.scrollTop = logContainer.scrollHeight;
-      }
-    }, 40);
-  });
-
   const FileTreeNode = (props: { node: TreeNode, depth: number }) => {
     const isExpanded = () => expandedFolders().has(props.node.path);
 
@@ -317,12 +307,17 @@ function App() {
   const [sidebarWidth, setSidebarWidth] = createSignal(220);
 
   let logContainer: HTMLDivElement | undefined;
-  let userScrolledUp = false;
-  const handleLogScroll = () => {
+  const scrollLogToBottom = () => {
     if (!logContainer) return;
-    const atBottom = logContainer.scrollHeight - logContainer.scrollTop - logContainer.clientHeight <= 25;
-    userScrolledUp = !atBottom;
+    logContainer.scrollTop = logContainer.scrollHeight;
   };
+
+  // Keep build output pinned to the newest line, like a terminal.
+  createEffect(() => {
+    logs().length;
+    requestAnimationFrame(scrollLogToBottom);
+  });
+
   let viewerContainer: HTMLDivElement | undefined;
   let editorContainer: HTMLDivElement | undefined;
   let pdfDoc: PDFDocumentProxy | null = null;
@@ -1270,7 +1265,7 @@ function App() {
                     <div style="width:8px;height:8px;border-radius:50%;background:#10b981"></div>
                   </div>
                 </div>
-                <div style="flex:1;overflow-y:scroll;padding: 0 16px 16px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;gap:2px;" ref={logContainer} onScroll={handleLogScroll}>
+                <div style="flex:1;overflow-y:scroll;padding: 0 16px 16px 16px;font-family:'JetBrains Mono',monospace;font-size:12px;gap:2px;" ref={logContainer}>
                   <For each={logs()}>
                     {(log) => (
                       <div class={`log-line log-${log.lvl}`}>
