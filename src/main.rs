@@ -565,6 +565,7 @@ async fn run_server(
         history_path,
         capabilities,
         frontend_assets,
+        cleanup_task: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
     let port = port_opt.unwrap_or(g_cfg.port);
@@ -575,13 +576,18 @@ async fn run_server(
 
     let state_c = state.clone();
     let ttl_secs = g_cfg.session_ttl_hours * 3600;
-    tokio::spawn(async move {
+    let cleanup_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;
             cleanup_expired_sessions(&state_c, ttl_secs).await;
         }
     });
+    // Store handle so we can abort the cleanup loop on shutdown.
+    {
+        let mut h = state.cleanup_task.lock().await;
+        *h = Some(cleanup_handle);
+    }
 
     let app = Router::new()
         .route("/health", get(|| async { "OK" }))
@@ -680,6 +686,50 @@ async fn shutdown_signal(state: AppState) {
     for sess_arc in sessions {
         let mut sess = sess_arc.lock().await;
         crate::state::cancel_session(&mut sess).await;
+    }
+    // Abort the periodic cleanup task if it's running to allow runtime to exit.
+    {
+        let mut guard = state.cleanup_task.lock().await;
+        if let Some(handle) = guard.take() {
+            info!("Aborting cleanup task");
+            handle.abort();
+            match tokio::time::timeout(Duration::from_secs(2), handle).await {
+                Ok(_) => info!("Cleanup task finished after abort"),
+                Err(_) => warn!("Cleanup task did not finish within timeout after abort"),
+            }
+        }
+    }
+    // Wait briefly for background tasks to finish; if they don't, force exit.
+    let graceful_wait = Duration::from_secs(3);
+    info!("Waiting up to {}s for graceful shutdown", graceful_wait.as_secs());
+    let wait_result = tokio::time::timeout(graceful_wait, async {
+        loop {
+            // Check whether any sessions still have active resources.
+            let still_active = {
+                let map = state.sessions.lock().await;
+                map.values().any(|sess_arc| {
+                    if let Ok(sess) = sess_arc.try_lock() {
+                        sess.task.is_some()
+                            || sess.process.is_some()
+                            || sess.watcher_task.is_some()
+                            || sess._watcher.is_some()
+                    } else {
+                        // If we can't lock, assume active.
+                        true
+                    }
+                })
+            };
+            if !still_active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+
+    if wait_result.is_err() {
+        warn!("Graceful shutdown timed out; forcing process exit");
+        std::process::exit(0);
     }
 }
 

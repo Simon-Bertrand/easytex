@@ -1,0 +1,77 @@
+bun install
+bun install v1.3.11 (af24e281)
+
+Checked 3 installs across 5 packages (no changes) [30.00ms]
+cd frontend && bun install
+bun install v1.3.11 (af24e281)
+
+Checked 100 installs across 139 packages (no changes) [318.00ms]
+cargo run -p xtask -- generate-types
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.60s
+     Running `target/debug/xtask generate-types`
+   Compiling easytex v0.2.0 (/net/jabba/home0/sb612679/.local/compiled/easytex)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.54s
+     Running unittests src/main.rs (target/debug/deps/easytex-b2513affc250f95d)
+
+running 14 tests
+test dto::export_bindings_buildartifactresponse ... ok
+test dto::export_bindings_configresponse ... ok
+test dto::export_bindings_adminmetricsresponse ... ok
+test dto::export_bindings_fileresponse ... ok
+test dto::export_bindings_synctexeditresponse ... ok
+test capabilities::export_bindings_runtimecapabilities ... ok
+test dto::export_bindings_lintresponse ... ok
+test dto::export_bindings_projectstatusresponse ... ok
+test dto::export_bindings_synctexviewresponse ... ok
+test events::export_bindings_diagnosticevent ... ok
+test dto::export_bindings_previewresponse ... ok
+test dto::export_bindings_projectsresponse ... ok
+test dto::export_bindings_filelistresponse ... ok
+test events::export_bindings_serverevent ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.08s
+
+Ensuring pdf.js files are available in frontend/public/vendor/pdfjs
+cd frontend && bun run build
+$ bun run types:rust && tsc -b && vite build
+$ bun scripts/generate-types.js
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running `target/debug/xtask generate-types`
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.30s
+     Running unittests src/main.rs (target/debug/deps/easytex-b2513affc250f95d)
+
+running 14 tests
+test dto::export_bindings_buildartifactresponse ... ok
+test dto::export_bindings_fileresponse ... ok
+test capabilities::export_bindings_runtimecapabilities ... ok
+test dto::export_bindings_adminmetricsresponse ... ok
+test dto::export_bindings_configresponse ... ok
+test dto::export_bindings_filelistresponse ... ok
+test dto::export_bindings_previewresponse ... ok
+test dto::export_bindings_projectsresponse ... ok
+test dto::export_bindings_projectstatusresponse ... ok
+test dto::export_bindings_synctexeditresponse ... ok
+test dto::export_bindings_synctexviewresponse ... ok
+test events::export_bindings_diagnosticevent ... ok
+test dto::export_bindings_lintresponse ... ok
+test events::export_bindings_serverevent ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.06s
+
+vite v8.0.13 building client environment for production...
+[2Ktransforming...✓ 1992 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                          0.46 kB │ gzip:   0.31 kB
+dist/assets/pdf.worker-B1D2UnXD.mjs  2,161.14 kB
+dist/assets/index-DzWswFK_.css           8.25 kB │ gzip:   2.52 kB
+dist/assets/pdf.worker-MBX_0gyM.js       0.06 kB │ gzip:   0.08 kB
+dist/assets/index-bx7-IiUq.js          460.45 kB │ gzip: 147.44 kB
+dist/assets/pdf-DGe5SQIh.js            468.42 kB │ gzip: 141.48 kB
+
+[33m[PLUGIN_TIMINGS] [0mYour build spent significant time in plugin `solid`. See https://rolldown.rs/options/checks#plugintimings for more details.
+
+✓ built in 11.82s
+cargo build --release
+   Compiling easytex v0.2.0 (/net/jabba/home0/sb612679/.local/compiled/easytex)
+    Finished `release` profile [optimized] target(s) in 55.36s

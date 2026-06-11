@@ -42,6 +42,8 @@ pub struct AppState {
     pub capabilities: RuntimeCapabilities,
     /// Frontend bundle decompressed once from the embedded archive at process startup.
     pub frontend_assets: Arc<FrontendAssets>,
+    /// Handle to the background cleanup task so it can be aborted on shutdown.
+    pub cleanup_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 /// Constant limit representing the maximum size of historic runs saved inside the JSON ledger.
@@ -134,6 +136,8 @@ pub struct Session {
     pub current_priority: Option<BuildPriority>,
     /// Monotonic token used to avoid stale build tasks clearing newer session state.
     pub build_generation: u64,
+    /// Optional join handle for the file-watcher background task so it can be aborted on shutdown.
+    pub watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Securely terminates any active subprocesses and handles abort routines on the active session thread.
@@ -141,6 +145,22 @@ pub async fn cancel_session(sess: &mut Session) {
     if let Some(h) = sess.task.take() {
         h.abort();
         debug!("Aborted build task");
+    }
+    
+    // Abort watcher background task if present — prevents orphaned loops holding runtime alive.
+    if let Some(w) = sess.watcher_task.take() {
+        w.abort();
+        debug!("Aborted watcher task, awaiting completion");
+        match tokio::time::timeout(std::time::Duration::from_secs(2), w).await {
+            Ok(_) => debug!("Watcher task finished after abort"),
+            Err(_) => warn!("Watcher task did not finish within timeout after abort"),
+        }
+    }
+    // Drop/stop the filesystem watcher instance if present to ensure any native
+    // threads are released and do not keep the process alive.
+    if let Some(_w) = sess._watcher.take() {
+        debug!("Dropping notify watcher instance");
+        drop(_w);
     }
     if let Some(process) = sess.process.take() {
         info!("Terminating process tree for PID: {}", process.pid());
@@ -167,6 +187,7 @@ pub async fn get_or_create_session(state: &AppState, name: &str) -> Arc<Mutex<Se
                 task: None,
                 process: None,
                 _watcher: None,
+                watcher_task: None,
                 last_accessed: now,
                 current_priority: None,
                 build_generation: 0,

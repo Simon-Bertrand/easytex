@@ -387,7 +387,8 @@ pub async fn sse_handler(
         }
         sess._watcher = Some(Box::new(w));
 
-        tokio::spawn(async move {
+        // Spawn the watcher loop and keep the JoinHandle so shutdown can abort it.
+        let watcher_handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             info!("Initial build triggered for {}", name_c);
             let _ = run_build(
@@ -411,6 +412,7 @@ pub async fn sse_handler(
                 .await;
             }
         });
+        sess.watcher_task = Some(watcher_handle);
     }
 
     let tx = sess.tx.clone();

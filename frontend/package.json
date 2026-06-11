@@ -14,7 +14,7 @@
     "@codemirror/legacy-modes": "^6.5.3",
     "codemirror": "^6.0.2",
     "lucide-solid": "^1.16.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^5.4.624",
     "solid-js": "^1.9.12"
   },
   "devDependencies": {

@@ -32,8 +32,8 @@ let pdfjsModule: typeof import('pdfjs-dist') | null = null;
 const loadPdfjs = async () => {
   if (!pdfjsModule) {
     const [pdfjs, worker] = await Promise.all([
-      import('pdfjs-dist'),
-      import('pdfjs-dist/build/pdf.worker.mjs?url'),
+      import('pdfjs-dist/legacy/build/pdf'),
+      import('pdfjs-dist/legacy/build/pdf.worker.mjs?url'),
     ]);
     pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
     pdfjsModule = pdfjs;
@@ -800,6 +800,10 @@ function App() {
     try {
       await loadPreviewInfo(p);
       const pdfjs = await loadPdfjs();
+      if (!pdfjs) {
+        console.error('Failed to load PDF.js');
+        return;
+      }
       const loadingTask = pdfjs.getDocument(easytexClient.pdfDocumentRequest(p));
       pdfDoc = await loadingTask.promise;
       setTotalPage(pdfDoc.numPages);

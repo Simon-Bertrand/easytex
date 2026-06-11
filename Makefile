@@ -1,19 +1,36 @@
-.PHONY: install types frontend front-build build docker-build-binary docker-build-runtime dev-binary dev make-dev check test tests test-e2e test-granular doc doc-open docs clean
+.PHONY: all install types pdf-deps frontend front-build build docker-build-binary docker-build-runtime dev-binary dev make-dev check test tests test-e2e test-granular doc doc-open docs clean
 
-CARGO ?= $(HOME)/.cargo/bin/cargo
+.DEFAULT_GOAL := all
+
+CARGO ?= cargo
 BUN ?= bun
 BUNX ?= bunx
 
 install:
 	$(BUN) install
 	cd frontend && $(BUN) install
-	$(BUNX) playwright install chromium
+
+# Default: generate types, ensure deps, fetch PDF assets, build frontend, then build the server binary
+all: install types pdf-deps frontend build
+
+
+# Copy pdf.js worker/main artifacts from node_modules into frontend/public so
+# the Vite build will include them and the compiled Rust binary will embed them.
+pdf-deps:
+	@echo "Ensuring pdf.js files are available in frontend/public/vendor/pdfjs"
+	@mkdir -p frontend/public/vendor/pdfjs
+	@if [ -d frontend/node_modules/pdfjs-dist/build ]; then \
+		cp -a frontend/node_modules/pdfjs-dist/build/* frontend/public/vendor/pdfjs/ 2>/dev/null || true; \
+	else \
+		echo "pdfjs-dist not installed in frontend; running frontend install"; \
+		cd frontend && $(BUN) install && cp -a node_modules/pdfjs-dist/build/* public/vendor/pdfjs/ 2>/dev/null || true; \
+	fi
 
 types:
 	$(CARGO) run -p xtask -- generate-types
 
 frontend:
-	cd frontend && $(BUN) run build
+	cd frontend && rm -rf dist && $(BUN) run build
 
 front-build: frontend
 
