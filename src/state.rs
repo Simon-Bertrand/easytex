@@ -140,12 +140,22 @@ pub struct Session {
     pub watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// Securely terminates any active subprocesses and handles abort routines on the active session thread.
-pub async fn cancel_session(sess: &mut Session) {
+/// Securely terminates any active subprocesses related to the build.
+pub async fn cancel_build(sess: &mut Session) {
     if let Some(h) = sess.task.take() {
         h.abort();
         debug!("Aborted build task");
     }
+    if let Some(process) = sess.process.take() {
+        info!("Terminating process tree for PID: {}", process.pid());
+        process.terminate().await;
+        debug!("Process terminated");
+    }
+}
+
+/// Securely terminates all session activities, including watcher tasks and build subprocesses.
+pub async fn cancel_session(sess: &mut Session) {
+    cancel_build(sess).await;
     
     // Abort watcher background task if present — prevents orphaned loops holding runtime alive.
     if let Some(w) = sess.watcher_task.take() {
@@ -161,11 +171,6 @@ pub async fn cancel_session(sess: &mut Session) {
     if let Some(_w) = sess._watcher.take() {
         debug!("Dropping notify watcher instance");
         drop(_w);
-    }
-    if let Some(process) = sess.process.take() {
-        info!("Terminating process tree for PID: {}", process.pid());
-        process.terminate().await;
-        debug!("Process terminated");
     }
 }
 

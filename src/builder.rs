@@ -15,7 +15,7 @@ use crate::events;
 use crate::fs_safety;
 use crate::process;
 use crate::state::{
-    cancel_session, get_or_create_session, record_build_history, AppState, BuildHistoryEntry,
+    cancel_build, get_or_create_session, record_build_history, AppState, BuildHistoryEntry,
     BuildPriority, BuildStatus, Session,
 };
 use crate::utils::{
@@ -396,7 +396,7 @@ pub async fn run_build(
         }
     }
 
-    cancel_session(&mut sess).await;
+    cancel_build(&mut sess).await;
     sess.build_generation = sess.build_generation.saturating_add(1);
     let generation = sess.build_generation;
     sess.current_priority = Some(priority);

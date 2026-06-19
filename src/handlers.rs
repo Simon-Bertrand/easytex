@@ -43,7 +43,7 @@ use crate::errors::{ok_json, AppError};
 use crate::events;
 use crate::frontend_assets::FRONTEND_DIST_HASH;
 use crate::fs_safety;
-use crate::state::{cancel_session, get_or_create_session, AppState, BuildPriority};
+use crate::state::{cancel_session, cancel_build, get_or_create_session, AppState, BuildPriority};
 use crate::utils::{
     html_escape, is_valid_entrypoint, is_valid_project_name, rand_hex_string, safe_path,
     safe_project_file, MAX_CONFIG_SIZE,
@@ -552,7 +552,7 @@ pub async fn admin_api_handler(
             if let Some(sess_arc) = map.remove(&name) {
                 info!("Killing build session for {}", name);
                 let mut sess = sess_arc.lock().await;
-                cancel_session(&mut sess).await;
+                cancel_build(&mut sess).await;
                 info!("Build process terminated for {}", name);
             } else {
                 debug!("No active session to kill for {}", name);
@@ -668,7 +668,7 @@ pub async fn api_handler(
             let map = st.sessions.lock().await;
             if let Some(arc) = map.get(&name) {
                 let mut sess = arc.lock().await;
-                cancel_session(&mut sess).await;
+                cancel_build(&mut sess).await;
                 let _ = sess.tx.send(events::status("Idle"));
                 let _ = sess.tx.send(events::log("err", "Build cancelled by user."));
             }
@@ -683,7 +683,7 @@ pub async fn api_handler(
             let map = st.sessions.lock().await;
             if let Some(arc) = map.get(&name) {
                 let mut sess = arc.lock().await;
-                cancel_session(&mut sess).await;
+                cancel_build(&mut sess).await;
                 let _ = sess.tx.send(events::status("Idle"));
             }
             drop(map);
