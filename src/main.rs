@@ -28,8 +28,6 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, Request},
     middleware::{self, Next},
     response::Response,
-    routing::{any, get},
-    Router,
 };
 use clap::{Parser, Subcommand};
 use std::{
@@ -48,10 +46,7 @@ use tracing::{debug, info, trace, warn};
 use crate::capabilities::{RuntimeCapabilities, OPTIONAL_TOOLS};
 use crate::config::GlobalConfig;
 use crate::frontend_assets::FrontendAssets;
-use crate::handlers::{
-    admin_api_handler, admin_dashboard, admin_metrics, api_handler, api_handler_no_name, get_pdf,
-    sse_handler, static_handler,
-};
+use crate::handlers::build_router;
 use crate::state::{cleanup_expired_sessions, load_build_history, AppState};
 use crate::utils::{command_exists, is_valid_project_name};
 
@@ -556,16 +551,19 @@ async fn run_server(
         frontend_assets.len()
     );
 
+    let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState {
         root: root.clone(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         config: Arc::new(g_cfg.clone()),
         build_semaphore: Arc::new(tokio::sync::Semaphore::new(g_cfg.max_concurrent_builds)),
+        tool_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         history: Arc::new(tokio::sync::Mutex::new(history)),
         history_path,
         capabilities,
         frontend_assets,
         cleanup_task: Arc::new(tokio::sync::Mutex::new(None)),
+        shutdown: Arc::new(shutdown_tx),
     };
 
     let port = port_opt.unwrap_or(g_cfg.port);
@@ -589,20 +587,9 @@ async fn run_server(
         *h = Some(cleanup_handle);
     }
 
-    let app = Router::new()
-        .route("/health", get(|| async { "OK" }))
-        .route("/ready", get(|| async { "OK" }))
-        .route("/admin", get(admin_dashboard))
-        .route("/api/admin/metrics", get(admin_metrics))
-        .route("/api/:cmd", any(api_handler_no_name))
-        .route("/api/:cmd/:name", any(api_handler))
-        .route("/api/admin/:cmd/:name", any(admin_api_handler))
-        .route("/events/:name", get(sse_handler))
-        .route("/pdf/:name", get(get_pdf))
-        .fallback(static_handler)
+    let app = build_router(state.clone())
         .layer(middleware::from_fn(logging_middleware))
-        .layer(cors_layer(&g_cfg))
-        .with_state(state.clone());
+        .layer(cors_layer(&g_cfg));
 
     info!("EasyTex starting");
     info!("Serving projects from: {}", root.display());
@@ -679,6 +666,8 @@ async fn shutdown_signal(state: AppState) {
     }
 
     info!("Shutdown requested; cancelling active sessions");
+    // Broadcast the shutdown signal to any background tasks subscribed to the watch channel.
+    let _ = state.shutdown.send(true);
     let sessions = {
         let map = state.sessions.lock().await;
         map.values().cloned().collect::<Vec<_>>()
@@ -804,6 +793,8 @@ mod tests {
             ("main.tex\n", false),
             ("main.tex\r", false),
             ("main\t.tex", false),
+            ("-main.tex", false),   // flag injection via leading hyphen
+            ("_main.tex", true),    // underscore start is allowed
         ];
         for (input, expected) in cases {
             assert_eq!(

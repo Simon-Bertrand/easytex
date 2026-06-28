@@ -90,7 +90,7 @@ pub async fn read_text_limited(path: &FsPath, max_bytes: usize) -> Result<String
     })?;
 
     let metadata = file.metadata().await?;
-    if metadata.len() as usize > max_bytes {
+    if usize::try_from(metadata.len()).unwrap_or(usize::MAX) > max_bytes {
         return Err(AppError::PayloadTooLarge(format!(
             "File too large ({} bytes, max {} bytes)",
             metadata.len(),

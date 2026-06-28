@@ -1,5 +1,5 @@
 use std::{
-    path::Path as FsPath,
+    path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,7 +10,8 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use crate::config::read_cfg;
+use crate::capabilities::RuntimeCapabilities;
+use crate::config::{read_cfg, GlobalConfig};
 use crate::events;
 use crate::fs_safety;
 use crate::process;
@@ -56,7 +57,7 @@ impl CommandOutcome {
 pub async fn get_word_count(proj_dir: &FsPath, entrypoint: &str) -> u32 {
     let mut visited = Vec::new();
     let mut stack = vec![proj_dir.join(entrypoint)];
-    let mut total = 0;
+    let mut total: u32 = 0;
     let mut scanned_files = 0usize;
 
     while let Some(path) = stack.pop() {
@@ -70,14 +71,14 @@ pub async fn get_word_count(proj_dir: &FsPath, entrypoint: &str) -> u32 {
         scanned_files += 1;
 
         if let Ok(content) = fs_safety::read_text_limited(&path, MAX_WORD_COUNT_FILE_BYTES).await {
-            total += content.split_whitespace().count() as u32;
+            total = total.saturating_add(u32::try_from(content.split_whitespace().count()).unwrap_or(u32::MAX));
 
             let mut search_pos = 0;
             while let Some((pos, marker_len)) = find_latex_include(&content[search_pos..]) {
                 let start = search_pos + pos;
                 if let Some(end) = content[start..].find('}') {
                     let mut sub = content[start + marker_len..start + end].trim().to_string();
-                    if !sub.ends_with(".tex") {
+                    if !sub.to_ascii_lowercase().ends_with(".tex") {
                         sub.push_str(".tex");
                     }
                     if let Some(sub_path) = safe_project_file(proj_dir, &sub) {
@@ -109,11 +110,13 @@ fn find_latex_include(haystack: &str) -> Option<(usize, usize)> {
 /// Resolves the size of the compiled PDF and returns a human-readable display string (e.g. `"45 KB"`, `"2.4 MB"`).
 pub async fn get_pdf_size(pdf_path: &FsPath) -> String {
     if let Ok(meta) = tokio::fs::metadata(&pdf_path).await {
+        // Precision loss is irrelevant for a human-readable size label.
+        #[allow(clippy::cast_precision_loss)]
         let kb = meta.len() as f64 / 1024.0;
         if kb > 1024.0 {
             return format!("{:.1} MB", kb / 1024.0);
         }
-        return format!("{:.0} KB", kb);
+        return format!("{kb:.0} KB");
     }
     "0 KB".into()
 }
@@ -156,7 +159,7 @@ fn diagnostic_from_log_line(line: &str, level: &str) -> Option<events::Diagnosti
     let mut message = line.trim().to_string();
 
     let parts = line.splitn(4, ':').collect::<Vec<_>>();
-    if parts.len() >= 3 && parts[0].ends_with(".tex") && parts[1].parse::<u32>().is_ok() {
+    if parts.len() >= 3 && parts[0].to_ascii_lowercase().ends_with(".tex") && parts[1].parse::<u32>().is_ok() {
         file = Some(parts[0].to_string());
         line_no = Some(parts[1].parse::<u32>().unwrap_or(1));
         if parts.len() == 4 && parts[2].parse::<u32>().is_ok() {
@@ -259,13 +262,14 @@ pub async fn clean_old_runs(proj_dir: &FsPath, active_run_id: Option<&str>) {
     runs.sort_by(|a, b| a.0.cmp(&b.0));
     let success_total = runs.iter().filter(|(name, _)| name.ends_with("_S")).count();
     let mut success_remaining = success_total;
+    let mut total_remaining = runs.len();
 
     for (name, path) in runs {
+        if total_remaining <= MAX_RUN_HISTORY_DIRS {
+            break;
+        }
         if Some(name.as_str()) == active_run_id {
             continue;
-        }
-        if runs_dir_count(&runs_dir).await <= MAX_RUN_HISTORY_DIRS {
-            break;
         }
         if name.ends_with("_S") && success_remaining <= MIN_SUCCESS_RUN_DIRS {
             continue;
@@ -275,25 +279,8 @@ pub async fn clean_old_runs(proj_dir: &FsPath, active_run_id: Option<&str>) {
         }
         debug!("Cleaning old run directory: {}", path.display());
         let _ = tokio::fs::remove_dir_all(&path).await;
+        total_remaining -= 1;
     }
-}
-
-/// Helper counting the total number of processed compile runs folders.
-async fn runs_dir_count(runs_dir: &FsPath) -> usize {
-    let mut count = 0;
-    let Ok(mut entries) = tokio::fs::read_dir(runs_dir).await else {
-        return 0;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if entry.file_type().await.is_ok_and(|ft| ft.is_dir()) {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.ends_with("_S") || name.ends_with("_F") {
-                count += 1;
-            }
-        }
-    }
-    count
 }
 
 /// Scans run folders and locates the absolute latest successful preview directory.
@@ -355,6 +342,449 @@ async fn finalize_run_dir(
     }
 
     (run_id, final_dir)
+}
+
+/// Spawns and supervises a single child process, streaming its stdout/stderr to
+/// the session broadcast channel and enforcing the configured build timeout.
+///
+/// Returns a [`CommandOutcome`] describing whether the process succeeded, failed,
+/// or was killed after exceeding `timeout_duration`.
+async fn run_cmd(
+    cmd: &mut Command,
+    tx: &broadcast::Sender<String>,
+    sess_arc: &Arc<Mutex<Session>>,
+    timeout_duration: Duration,
+    generation: u64,
+) -> CommandOutcome {
+    process::prepare_command(cmd);
+
+    match cmd.spawn() {
+        Err(e) => {
+            warn!("Failed to spawn process: {}", e);
+            let _ = tx.send(events::log("err", format!("Failed to spawn process: {e}")));
+            CommandOutcome::Failed
+        }
+        Ok(mut child) => {
+            let tracked_process = match process::track_child(&child) {
+                Ok(process) => process,
+                Err(e) => {
+                    warn!("Failed to track process tree: {}", e);
+                    let _ = tx.send(events::log(
+                        "err",
+                        format!("Failed to track process tree: {e}"),
+                    ));
+                    let _ = child.kill().await;
+                    return CommandOutcome::Failed;
+                }
+            };
+            let pid = tracked_process.as_ref().map(process::RunningProcess::pid);
+            debug!("Build process started with PID: {:?}", pid);
+            {
+                let mut sess = sess_arc.lock().await;
+                if sess.build_generation != generation {
+                    drop(sess);
+                    if let Some(process) = tracked_process {
+                        process.terminate().await;
+                    } else {
+                        let _ = child.kill().await;
+                    }
+                    return CommandOutcome::Failed;
+                }
+                sess.process = tracked_process;
+                sess.last_accessed = Instant::now();
+            }
+
+            let Some(stdout) = child.stdout.take() else {
+                warn!("Build process stdout unavailable");
+                return CommandOutcome::Failed;
+            };
+            let Some(stderr) = child.stderr.take() else {
+                warn!("Build process stderr unavailable");
+                return CommandOutcome::Failed;
+            };
+            let tx_c = tx.clone();
+            let h1 = tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    emit_log_line(&tx_c, log_level_for_stdout(&line), line);
+                }
+            });
+            let tx_c2 = tx.clone();
+            let h2 = tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    emit_log_line(&tx_c2, log_level_for_stderr(&line), line);
+                }
+            });
+
+            let mut timed_out = false;
+            let status = match tokio::time::timeout(timeout_duration, child.wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    timed_out = true;
+                    warn!("Build timeout reached - killing process");
+                    let _ = tx.send(events::log(
+                        "err",
+                        format!(
+                            "Timeout reached ({}s). Killing process group.",
+                            timeout_duration.as_secs()
+                        ),
+                    ));
+                    let process = {
+                        let mut sess = sess_arc.lock().await;
+                        if sess.build_generation == generation {
+                            sess.process.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(process) = process {
+                        process.terminate().await;
+                    } else {
+                        let _ = child.kill().await;
+                    }
+                    child.wait().await
+                }
+            };
+
+            let _ = h1.await;
+            let _ = h2.await;
+            {
+                let mut sess = sess_arc.lock().await;
+                if sess.build_generation == generation {
+                    sess.process = None;
+                    sess.last_accessed = Instant::now();
+                }
+            }
+            if timed_out {
+                return CommandOutcome::TimedOut;
+            }
+            match status {
+                Ok(s) => {
+                    if s.success() {
+                        debug!("Build process completed successfully");
+                        CommandOutcome::Success
+                    } else {
+                        warn!("Build process exited with status: {}", s);
+                        CommandOutcome::Failed
+                    }
+                }
+                Err(e) => {
+                    warn!("Build process wait error: {}", e);
+                    let _ = tx.send(events::log("err", format!("Wait error: {e}")));
+                    CommandOutcome::Failed
+                }
+            }
+        }
+    }
+}
+
+/// Prepares the pending run directory for a build.
+///
+/// Recovers intermediate artifacts from the most recent successful run (to enable
+/// incremental compilation), creates the run directory, and mirrors the project's
+/// sub-directory structure. Returns the created run directory path, or `Err(())`
+/// if the run directory could not be created.
+async fn prepare_run_dir(
+    proj_dir: &FsPath,
+    runs_base_dir: &FsPath,
+    pending_run_id: &str,
+) -> Result<PathBuf, ()> {
+    let run_dir = runs_base_dir.join(pending_run_id);
+
+    // 1. Recover/copy intermediate files from the previous successful run for incrementality.
+    if let Some((prev_run, prev_run_dir)) = latest_success_run_dir(runs_base_dir).await {
+        debug!("Copying intermediate files from previous run: {}", prev_run);
+        if let Ok(mut entries) = tokio::fs::read_dir(&prev_run_dir).await {
+            let _ = tokio::fs::create_dir_all(&run_dir).await;
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                        if ext != "pdf" {
+                            let target = run_dir.join(entry.file_name());
+                            let _ = tokio::fs::copy(&path, &target).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Ensure the run directory exists.
+    if let Err(e) = tokio::fs::create_dir_all(&run_dir).await {
+        warn!("Failed to create run dir: {}", e);
+        return Err(());
+    }
+
+    // 3. Mirror the project's sub-directory structure into the run directory.
+    debug!("Preparing build directory structure");
+    let mut walker = vec![proj_dir.to_path_buf()];
+    while let Some(d) = walker.pop() {
+        if let Ok(mut entries) = tokio::fs::read_dir(&d).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
+                if let Ok(ft) = e.file_type().await {
+                    if ft.is_dir() {
+                        let p = e.path();
+                        let n = e.file_name();
+                        if n != "build" && n != ".git" && n != "target" && n != ".vscode" && n != ".zed"
+                        {
+                            if let Ok(rel) = p.strip_prefix(proj_dir) {
+                                let _ = tokio::fs::create_dir_all(run_dir.join(rel)).await;
+                            }
+                            walker.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(run_dir)
+}
+
+/// Runs the LaTeX compilation engine (Tectonic or latexmk) followed by optional
+/// `texloganalyser` warning extraction, returning the compiler's outcome.
+#[allow(clippy::too_many_arguments)]
+async fn execute_build(
+    proj_dir: &FsPath,
+    run_dir: &FsPath,
+    entrypoint: &str,
+    tx: &broadcast::Sender<String>,
+    sess_arc: &Arc<Mutex<Session>>,
+    timeout: Duration,
+    generation: u64,
+    allow_shell_escape: bool,
+    capabilities: &RuntimeCapabilities,
+) -> CommandOutcome {
+    let stem = entrypoint.replace(".tex", "");
+    let _ = tx.send(events::log("dim", format!("Building {entrypoint}...")));
+    debug!("Compilation engine starting");
+
+    #[cfg(not(feature = "latexmk"))]
+    let build_outcome = {
+        let _ = allow_shell_escape;
+        info!("Using Tectonic engine");
+        let _ = tx.send(events::log("dim", "Tectonic engine active..."));
+        let mut cmd = Command::new("tectonic");
+        cmd.args([
+            "-X",
+            "compile",
+            entrypoint,
+            "--synctex",
+            "--outdir",
+            &run_dir.to_string_lossy(),
+        ])
+        .current_dir(proj_dir);
+        run_cmd(&mut cmd, tx, sess_arc, timeout, generation).await
+    };
+
+    #[cfg(feature = "latexmk")]
+    let build_outcome = {
+        info!("Using Latexmk fallback");
+        let _ = tx.send(events::log(
+            "warn",
+            "Latexmk feature active. Using Latexmk fallback...",
+        ));
+        let mut cmd = Command::new("texfot");
+        cmd.args([
+            "latexmk",
+            "-pdf",
+            "-interaction=nonstopmode",
+            "-synctex=1",
+            "-file-line-error",
+            "-recorder",
+            "-f",
+            &format!("-outdir={}", run_dir.to_string_lossy()),
+            entrypoint,
+        ])
+        .current_dir(proj_dir);
+        if allow_shell_escape {
+            cmd.arg("-shell-escape");
+        }
+
+        let texinputs = format!("{}:{}/build:", proj_dir.display(), proj_dir.display());
+        cmd.env("TEXINPUTS", texinputs);
+        run_cmd(&mut cmd, tx, sess_arc, timeout, generation).await
+    };
+
+    let log_file = run_dir.join(format!("{stem}.log"));
+    if log_file.exists() && capabilities.log_analysis {
+        debug!("Analyzing build warnings");
+        let mut analyzer = Command::new("texloganalyser");
+        analyzer
+            .args(["-w", log_file.to_str().unwrap_or_default()])
+            .current_dir(proj_dir);
+        let _ = tx.send(events::log("dim", "Analyzing warnings..."));
+        let _ = run_cmd(&mut analyzer, tx, sess_arc, timeout, generation).await;
+    } else if log_file.exists() {
+        debug!("Skipping texloganalyser because it is not installed");
+    }
+
+    build_outcome
+}
+
+/// Compresses the freshly built PDF in place using Ghostscript, when both the
+/// configuration requests it and Ghostscript is available. Falls back to the
+/// uncompressed PDF on timeout or failure.
+#[allow(clippy::too_many_arguments)]
+async fn compress_pdf_if_enabled(
+    pdf_path: &FsPath,
+    run_dir: &FsPath,
+    tx: &broadcast::Sender<String>,
+    sess_arc: &Arc<Mutex<Session>>,
+    gs_timeout: Duration,
+    generation: u64,
+    config: &GlobalConfig,
+    capabilities: &RuntimeCapabilities,
+) {
+    if config.compress_pdf && capabilities.pdf_compression {
+        debug!("Compressing PDF");
+        let compressed_path = run_dir.join("compressed.pdf");
+        let mut gs = Command::new("gs");
+        gs.args([
+            "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.4",
+            "-dPDFSETTINGS=/screen",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-dBATCH",
+            &format!("-sOutputFile={}", compressed_path.display()),
+            &pdf_path.display().to_string(),
+        ])
+        .current_dir(run_dir);
+        match run_cmd(&mut gs, tx, sess_arc, gs_timeout, generation).await {
+            CommandOutcome::Success => {
+                if tokio::fs::rename(&compressed_path, pdf_path).await.is_ok() {
+                    info!("PDF compressed successfully");
+                    let _ = tx.send(events::log("ok", "PDF compressed successfully."));
+                } else {
+                    warn!("Failed to replace original PDF with compressed PDF");
+                    let _ = tx.send(events::log(
+                        "warn",
+                        "PDF compression finished, but replacing the original PDF failed.",
+                    ));
+                }
+            }
+            CommandOutcome::TimedOut => {
+                warn!("PDF compression timed out");
+                let _ = tx.send(events::log(
+                    "warn",
+                    "PDF compression timed out; keeping the uncompressed PDF.",
+                ));
+            }
+            CommandOutcome::Failed => {
+                warn!("PDF compression failed");
+                let _ = tx.send(events::log(
+                    "warn",
+                    "PDF compression failed; keeping the uncompressed PDF.",
+                ));
+            }
+        }
+    } else if config.compress_pdf {
+        warn!("PDF compression requested but Ghostscript (gs) is not installed");
+        let _ = tx.send(events::log(
+            "warn",
+            "PDF compression skipped: Ghostscript (gs) is not installed.",
+        ));
+    }
+}
+
+/// Finalizes a completed build: renames the pending run directory to its outcome
+/// suffix, records history, emits the terminal SSE events, and schedules cleanup
+/// of stale run directories. Handles both the success and failure paths.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_build(
+    state: &AppState,
+    proj_dir: &FsPath,
+    run_dir: &FsPath,
+    runs_base_dir: &FsPath,
+    run_timestamp: &str,
+    outcome: CommandOutcome,
+    start_time: Instant,
+    name: &str,
+    label: &'static str,
+    entrypoint: &str,
+    pdf_path: &FsPath,
+    tx: &broadcast::Sender<String>,
+) -> BuildStatus {
+    let status = outcome.build_status();
+
+    if outcome != CommandOutcome::Success {
+        warn!("Build ended with status {} for {}", status.as_str(), name);
+        let message = if status == BuildStatus::TimedOut {
+            "Build timed out. Check logs for details."
+        } else {
+            "Build failed. Check logs for details."
+        };
+        let _ = tx.send(events::log("err", message));
+        let _ = tx.send(events::status(status.as_str()));
+        let (failed_run_id, _) = finalize_run_dir(
+            run_dir,
+            runs_base_dir,
+            run_timestamp,
+            status.run_suffix().unwrap_or('F'),
+        )
+        .await;
+        if let Err(e) = record_build_history(
+            state,
+            history_entry(name, label, start_time.elapsed().as_secs_f32(), status),
+        )
+        .await
+        {
+            warn!("Failed to persist build history: {}", e);
+        }
+        clean_old_runs(proj_dir, Some(&failed_run_id)).await;
+        return status;
+    }
+
+    let build_duration = start_time.elapsed().as_secs_f32();
+    info!("Build succeeded in {:.1}s", build_duration);
+
+    let pdf_size = get_pdf_size(pdf_path).await;
+    let words = get_word_count(proj_dir, entrypoint).await;
+    debug!("Build stats - Size: {}, Words: {}", pdf_size, words);
+
+    let (final_run_id, _) = finalize_run_dir(
+        run_dir,
+        runs_base_dir,
+        run_timestamp,
+        BuildStatus::Success.run_suffix().unwrap_or('S'),
+    )
+    .await;
+    let _ = tokio::fs::remove_file(proj_dir.join("build").join("preview.json")).await;
+    let _ = tokio::fs::remove_file(proj_dir.join("build").join("preview.json.tmp")).await;
+
+    let _ = tx.send(events::log(
+        "ok",
+        format!("Build complete in {build_duration:.1}s"),
+    ));
+    let _ = tx.send(events::pdf_reload());
+    let _ = tx.send(events::stats(
+        format!("{build_duration:.1}s"),
+        pdf_size,
+        words,
+    ));
+    let _ = tx.send(events::status("Idle"));
+
+    if let Err(e) = record_build_history(
+        state,
+        history_entry(name, label, build_duration, BuildStatus::Success),
+    )
+    .await
+    {
+        warn!("Failed to persist build history: {}", e);
+    } else {
+        info!("Build history updated");
+    }
+
+    // Clean old runs in the background.
+    let proj_dir_c = proj_dir.to_path_buf();
+    tokio::spawn(async move {
+        clean_old_runs(&proj_dir_c, Some(&final_run_id)).await;
+    });
+
+    status
 }
 
 /// Orchestrates the asynchronous, semaphore-guarded LaTeX compilation pipeline.
@@ -471,417 +901,87 @@ pub async fn run_build(
         let start_time = Instant::now();
 
         let runs_base_dir = proj_dir.join("build").join("runs");
-        let run_dir = runs_base_dir.join(&pending_run_id);
         let stem = entrypoint.replace(".tex", "");
-        let pdf_path = run_dir.join(format!("{}.pdf", stem));
 
         if toml::from_str::<crate::config::Config>(&raw_cfg).is_err() {
             warn!("Invalid EasyTex.toml for {}, using defaults", name);
-            let _ = tx.send(events::log(
-                "err",
-                "EasyTex.toml is invalid. Using defaults.",
-            ));
+            let _ = tx.send(events::log("err", "EasyTex.toml is invalid. Using defaults."));
         }
 
-        // 1. Try to recover/copy intermediate files from the previous successful run to make this build incremental.
-        if let Some((prev_run, prev_run_dir)) = latest_success_run_dir(&runs_base_dir).await {
-            debug!("Copying intermediate files from previous run: {}", prev_run);
-            if let Ok(mut entries) = tokio::fs::read_dir(&prev_run_dir).await {
-                let _ = tokio::fs::create_dir_all(&run_dir).await;
-                while let Ok(Some(entry)) = entries.next_entry().await {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                            if ext != "pdf" {
-                                let target = run_dir.join(entry.file_name());
-                                let _ = tokio::fs::copy(&path, &target).await;
-                            }
-                        }
-                    }
-                }
+        // 1. Prepare the run directory (incremental file recovery + structure mirroring).
+        let run_dir = match prepare_run_dir(&proj_dir, &runs_base_dir, &pending_run_id).await {
+            Ok(dir) => dir,
+            Err(()) => {
+                let _ = tx.send(events::log("err", "Failed to create run directory."));
+                let _ = tx.send(events::status("Idle"));
+                return;
             }
-        }
-
-        // Ensure run_dir exists:
-        if let Err(e) = tokio::fs::create_dir_all(&run_dir).await {
-            warn!("Failed to create run dir for {}: {}", name, e);
-            let _ = tx.send(events::log(
-                "err",
-                format!("Failed to create run dir: {}", e),
-            ));
-            let _ = tx.send(events::status("Idle"));
-            return;
-        }
-
-        debug!("Preparing build directory structure for {}", name);
-        let mut walker = vec![proj_dir.clone()];
-        while let Some(d) = walker.pop() {
-            if let Ok(mut entries) = tokio::fs::read_dir(&d).await {
-                while let Ok(Some(e)) = entries.next_entry().await {
-                    if let Ok(ft) = e.file_type().await {
-                        if ft.is_dir() {
-                            let p = e.path();
-                            let n = e.file_name();
-                            if n != "build"
-                                && n != ".git"
-                                && n != "target"
-                                && n != ".vscode"
-                                && n != ".zed"
-                            {
-                                if let Ok(rel) = p.strip_prefix(&proj_dir) {
-                                    let _ = tokio::fs::create_dir_all(run_dir.join(rel)).await;
-                                }
-                                walker.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        async fn run_cmd(
-            cmd: &mut Command,
-            tx: &broadcast::Sender<String>,
-            sess_arc: &Arc<Mutex<Session>>,
-            timeout_duration: Duration,
-            generation: u64,
-        ) -> CommandOutcome {
-            process::prepare_command(cmd);
-
-            match cmd.spawn() {
-                Err(e) => {
-                    warn!("Failed to spawn process: {}", e);
-                    let _ = tx.send(events::log(
-                        "err",
-                        format!("Failed to spawn process: {}", e),
-                    ));
-                    CommandOutcome::Failed
-                }
-                Ok(mut child) => {
-                    let tracked_process = match process::track_child(&child) {
-                        Ok(process) => process,
-                        Err(e) => {
-                            warn!("Failed to track process tree: {}", e);
-                            let _ = tx.send(events::log(
-                                "err",
-                                format!("Failed to track process tree: {}", e),
-                            ));
-                            let _ = child.kill().await;
-                            return CommandOutcome::Failed;
-                        }
-                    };
-                    let pid = tracked_process.as_ref().map(|process| process.pid());
-                    debug!("Build process started with PID: {:?}", pid);
-                    {
-                        let mut sess = sess_arc.lock().await;
-                        if sess.build_generation != generation {
-                            drop(sess);
-                            if let Some(process) = tracked_process {
-                                process.terminate().await;
-                            } else {
-                                let _ = child.kill().await;
-                            }
-                            return CommandOutcome::Failed;
-                        }
-                        sess.process = tracked_process;
-                        sess.last_accessed = Instant::now();
-                    }
-
-                    let Some(stdout) = child.stdout.take() else {
-                        warn!("Build process stdout unavailable");
-                        return CommandOutcome::Failed;
-                    };
-                    let Some(stderr) = child.stderr.take() else {
-                        warn!("Build process stderr unavailable");
-                        return CommandOutcome::Failed;
-                    };
-                    let tx_c = tx.clone();
-                    let h1 = tokio::spawn(async move {
-                        let mut lines = tokio::io::BufReader::new(stdout).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            emit_log_line(&tx_c, log_level_for_stdout(&line), line);
-                        }
-                    });
-                    let tx_c2 = tx.clone();
-                    let h2 = tokio::spawn(async move {
-                        let mut lines = tokio::io::BufReader::new(stderr).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            emit_log_line(&tx_c2, log_level_for_stderr(&line), line);
-                        }
-                    });
-
-                    let mut timed_out = false;
-                    let status = match tokio::time::timeout(timeout_duration, child.wait()).await {
-                        Ok(status) => status,
-                        Err(_) => {
-                            timed_out = true;
-                            warn!("Build timeout reached - killing process");
-                            let _ = tx.send(events::log(
-                                "err",
-                                format!(
-                                    "Timeout reached ({}s). Killing process group.",
-                                    timeout_duration.as_secs()
-                                ),
-                            ));
-                            let process = {
-                                let mut sess = sess_arc.lock().await;
-                                if sess.build_generation == generation {
-                                    sess.process.take()
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(process) = process {
-                                process.terminate().await;
-                            } else {
-                                let _ = child.kill().await;
-                            }
-                            child.wait().await
-                        }
-                    };
-
-                    let _ = h1.await;
-                    let _ = h2.await;
-                    {
-                        let mut sess = sess_arc.lock().await;
-                        if sess.build_generation == generation {
-                            sess.process = None;
-                            sess.last_accessed = Instant::now();
-                        }
-                    }
-                    if timed_out {
-                        return CommandOutcome::TimedOut;
-                    }
-                    match status {
-                        Ok(s) => {
-                            if s.success() {
-                                debug!("Build process completed successfully");
-                            } else {
-                                warn!("Build process exited with status: {}", s);
-                            }
-                            if s.success() {
-                                CommandOutcome::Success
-                            } else {
-                                CommandOutcome::Failed
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Build process wait error: {}", e);
-                            let _ = tx.send(events::log("err", format!("Wait error: {}", e)));
-                            CommandOutcome::Failed
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = tx.send(events::log("dim", format!("Building {}...", entrypoint)));
-        debug!("Compilation engine starting");
-
-        #[cfg(not(feature = "latexmk"))]
-        let build_outcome = {
-            info!("Using Tectonic engine");
-            let _ = tx.send(events::log("dim", "Tectonic engine active..."));
-            let mut cmd = Command::new("tectonic");
-            cmd.args([
-                "-X",
-                "compile",
-                &entrypoint,
-                "--synctex",
-                "--outdir",
-                &run_dir.to_string_lossy(),
-            ])
-            .current_dir(&proj_dir);
-            run_cmd(&mut cmd, &tx, &sess_arc_c, timeout_duration, generation).await
         };
+        let pdf_path = run_dir.join(format!("{stem}.pdf"));
 
-        #[cfg(feature = "latexmk")]
-        let build_outcome = {
-            info!("Using Latexmk fallback");
-            let _ = tx.send(events::log(
-                "warn",
-                "Latexmk feature active. Using Latexmk fallback...",
-            ));
-            let mut cmd = Command::new("texfot");
-            cmd.args([
-                "latexmk",
-                "-pdf",
-                "-interaction=nonstopmode",
-                "-synctex=1",
-                "-file-line-error",
-                "-recorder",
-                "-f",
-                &format!("-outdir={}", run_dir.to_string_lossy()),
-                &entrypoint,
-            ])
-            .current_dir(&proj_dir);
-            if state.config.allow_shell_escape {
-                cmd.arg("-shell-escape");
+        // 2. Run the compilation engine (+ optional log analysis).
+        let outcome = execute_build(
+            &proj_dir,
+            &run_dir,
+            &entrypoint,
+            &tx,
+            &sess_arc_c,
+            timeout_duration,
+            generation,
+            state.config.allow_shell_escape,
+            &state.capabilities,
+        )
+        .await;
+
+        // 3. On success, verify SyncTeX output and compress the PDF if enabled.
+        if outcome == CommandOutcome::Success {
+            let synctex_path = run_dir.join(format!("{stem}.synctex.gz"));
+            if synctex_path.exists() {
+                debug!("SyncTeX data ready: {}", synctex_path.display());
+            } else {
+                warn!("SyncTeX data missing for {}", name);
+                let _ = tx.send(events::log(
+                    "warn",
+                    "SyncTeX data not generated; source/PDF navigation may be unavailable.",
+                ));
             }
 
-            let texinputs = format!("{}:{}/build:", proj_dir.display(), proj_dir.display());
-            cmd.env("TEXINPUTS", texinputs);
-            run_cmd(&mut cmd, &tx, &sess_arc_c, timeout_duration, generation).await
-        };
-
-        let log_file = run_dir.join(format!("{}.log", stem));
-        if log_file.exists() && state.capabilities.log_analysis {
-            debug!("Analyzing build warnings");
-            let mut analyzer = Command::new("texloganalyser");
-            analyzer
-                .args(["-w", log_file.to_str().unwrap_or_default()])
-                .current_dir(&proj_dir);
-            let _ = tx.send(events::log("dim", "Analyzing warnings..."));
-            let _ = run_cmd(
-                &mut analyzer,
+            let gs_timeout = timeout_duration.saturating_sub(start_time.elapsed());
+            compress_pdf_if_enabled(
+                &pdf_path,
+                &run_dir,
                 &tx,
                 &sess_arc_c,
-                timeout_duration,
+                gs_timeout,
                 generation,
+                &state.config,
+                &state.capabilities,
             )
             .await;
-        } else if log_file.exists() {
-            debug!("Skipping texloganalyser because it is not installed");
         }
 
-        if build_outcome != CommandOutcome::Success {
-            let status = build_outcome.build_status();
-            warn!("Build ended with status {} for {}", status.as_str(), name);
-            let message = if status == BuildStatus::TimedOut {
-                "Build timed out. Check logs for details."
-            } else {
-                "Build failed. Check logs for details."
-            };
-            let _ = tx.send(events::log("err", message));
-            let _ = tx.send(events::status(status.as_str()));
-            let (failed_run_id, _) = finalize_run_dir(
-                &run_dir,
-                &runs_base_dir,
-                &run_timestamp,
-                status.run_suffix().unwrap_or('F'),
-            )
-            .await;
-            if let Err(e) = record_build_history(
-                &state,
-                history_entry(&name, label, start_time.elapsed().as_secs_f32(), status),
-            )
-            .await
-            {
-                warn!("Failed to persist build history: {}", e);
-            }
-            clean_old_runs(&proj_dir, Some(&failed_run_id)).await;
-            return;
-        }
-
-        let synctex_path = run_dir.join(format!("{}.synctex.gz", stem));
-        if synctex_path.exists() {
-            debug!("SyncTeX data ready: {}", synctex_path.display());
-        } else {
-            warn!("SyncTeX data missing for {}", name);
-            let _ = tx.send(events::log(
-                "warn",
-                "SyncTeX data not generated; source/PDF navigation may be unavailable.",
-            ));
-        }
-
-        let build_duration = start_time.elapsed().as_secs_f32();
-        info!("Build succeeded in {:.1}s", build_duration);
-
-        if state.config.compress_pdf && state.capabilities.pdf_compression {
-            debug!("Compressing PDF");
-            let compressed_path = run_dir.join("compressed.pdf");
-            let mut gs = Command::new("gs");
-            gs.args([
-                "-sDEVICE=pdfwrite",
-                "-dCompatibilityLevel=1.4",
-                "-dPDFSETTINGS=/screen",
-                "-dNOPAUSE",
-                "-dQUIET",
-                "-dBATCH",
-                &format!("-sOutputFile={}", compressed_path.display()),
-                &pdf_path.display().to_string(),
-            ])
-            .current_dir(&run_dir);
-            match run_cmd(&mut gs, &tx, &sess_arc_c, timeout_duration, generation).await {
-                CommandOutcome::Success => {
-                    if tokio::fs::rename(&compressed_path, &pdf_path).await.is_ok() {
-                        info!("PDF compressed successfully");
-                        let _ = tx.send(events::log("ok", "PDF compressed successfully."));
-                    } else {
-                        warn!("Failed to replace original PDF with compressed PDF");
-                        let _ = tx.send(events::log(
-                            "warn",
-                            "PDF compression finished, but replacing the original PDF failed.",
-                        ));
-                    }
-                }
-                CommandOutcome::TimedOut => {
-                    warn!("PDF compression timed out");
-                    let _ = tx.send(events::log(
-                        "warn",
-                        "PDF compression timed out; keeping the uncompressed PDF.",
-                    ));
-                }
-                CommandOutcome::Failed => {
-                    warn!("PDF compression failed");
-                    let _ = tx.send(events::log(
-                        "warn",
-                        "PDF compression failed; keeping the uncompressed PDF.",
-                    ));
-                }
-            }
-        } else if state.config.compress_pdf {
-            warn!("PDF compression requested but Ghostscript (gs) is not installed");
-            let _ = tx.send(events::log(
-                "warn",
-                "PDF compression skipped: Ghostscript (gs) is not installed.",
-            ));
-        }
-
-        let pdf_size = get_pdf_size(&pdf_path).await;
-        let words = get_word_count(&proj_dir, &entrypoint).await;
-        debug!("Build stats - Size: {}, Words: {}", pdf_size, words);
-
-        let (final_run_id, _) = finalize_run_dir(
+        // 4. Finalize: rename the run directory, record history, emit events, schedule cleanup.
+        let final_status = finalize_build(
+            &state,
+            &proj_dir,
             &run_dir,
             &runs_base_dir,
             &run_timestamp,
-            BuildStatus::Success.run_suffix().unwrap_or('S'),
+            outcome,
+            start_time,
+            &name,
+            label,
+            &entrypoint,
+            &pdf_path,
+            &tx,
         )
         .await;
-        let _ = tokio::fs::remove_file(proj_dir.join("build").join("preview.json")).await;
-        let _ = tokio::fs::remove_file(proj_dir.join("build").join("preview.json.tmp")).await;
 
-        let _ = tx.send(events::log(
-            "ok",
-            format!("Build complete in {:.1}s", build_duration),
-        ));
-        let _ = tx.send(events::pdf_reload());
-        let _ = tx.send(events::stats(
-            format!("{:.1}s", build_duration),
-            pdf_size,
-            words,
-        ));
-        let _ = tx.send(events::status("Idle"));
-
-        if let Err(e) = record_build_history(
-            &state,
-            history_entry(&name, label, build_duration, BuildStatus::Success),
-        )
-        .await
-        {
-            warn!("Failed to persist build history: {}", e);
-        } else {
-            info!("Build history updated");
-        }
-
-        // Clean old runs in the background
-        let proj_dir_c = proj_dir.clone();
-        tokio::spawn(async move {
-            clean_old_runs(&proj_dir_c, Some(&final_run_id)).await;
-        });
-
-        info!("Build completed for {}", name);
+        info!(
+            "Build completed for {} with status {}",
+            name,
+            final_status.as_str()
+        );
     }));
 }
 

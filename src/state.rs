@@ -34,6 +34,8 @@ pub struct AppState {
     pub config: Arc<GlobalConfig>,
     /// Limit-controlling semaphore protecting system resources from concurrent build overloading.
     pub build_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Semaphore limiting concurrent invocations of external editor tools (`tex-fmt`, `chktex`).
+    pub tool_semaphore: Arc<tokio::sync::Semaphore>,
     /// Historic compilation records of all processed projects.
     pub history: Arc<Mutex<Vec<BuildHistoryEntry>>>,
     /// Storage path pointing to the persistent JSON history ledger.
@@ -44,6 +46,8 @@ pub struct AppState {
     pub frontend_assets: Arc<FrontendAssets>,
     /// Handle to the background cleanup task so it can be aborted on shutdown.
     pub cleanup_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Broadcast channel signalling a graceful shutdown to interested background tasks.
+    pub shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Constant limit representing the maximum size of historic runs saved inside the JSON ledger.

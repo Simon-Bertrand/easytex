@@ -70,7 +70,7 @@ fn build_frontend_archive_from_bytes(files: Vec<(String, Vec<u8>)>) -> anyhow::R
             path_bytes.len() <= u32::MAX as usize,
             "frontend asset path is too long: {relative}"
         );
-        archive.write_all(&(path_bytes.len() as u32).to_le_bytes())?;
+        archive.write_all(&u32::try_from(path_bytes.len()).expect("path len checked above").to_le_bytes())?;
         archive.write_all(&(content.len() as u64).to_le_bytes())?;
         archive.write_all(path_bytes)?;
         archive.write_all(&content)?;

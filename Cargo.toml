@@ -27,6 +27,11 @@ serde_yaml = "0.9"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [features]
 default = ["embed-ui"]

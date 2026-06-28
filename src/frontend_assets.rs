@@ -11,6 +11,7 @@
 //! binary footprints, and guarantees rapid-fire web GUI asset delivery.
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::io::Read;
@@ -25,8 +26,11 @@ pub const FRONTEND_DIST_HASH: &str = env!("EASYTEX_FRONTEND_DIST_HASH");
 /// Thread-safe manager holding the decompressed in-memory SolidJS frontend asset files map.
 #[derive(Clone)]
 pub struct FrontendAssets {
-    /// Internal hash map matching relative asset paths to decompressed byte arrays.
-    files: HashMap<String, Vec<u8>>,
+    /// Internal hash map matching relative asset paths to decompressed byte buffers.
+    ///
+    /// Values are reference-counted `Bytes`, so cloning a buffer for an HTTP
+    /// response is an O(1) atomic-refcount bump rather than a full copy.
+    files: HashMap<String, Bytes>,
 }
 
 impl FrontendAssets {
@@ -48,8 +52,11 @@ impl FrontendAssets {
     /// Queries the in-memory files map and retrieves a pointer to the decompressed byte buffer.
     ///
     /// Returns `None` if the asset path does not exist.
-    pub fn get(&self, path: &str) -> Option<&[u8]> {
-        self.files.get(path).map(Vec::as_slice)
+    ///
+    /// The returned `Bytes` is a cheap, reference-counted clone of the shared
+    /// in-memory buffer (no byte copy is performed).
+    pub fn get(&self, path: &str) -> Option<Bytes> {
+        self.files.get(path).cloned()
     }
 
     /// Returns the total count of pre-compiled assets held inside the manager.
@@ -70,13 +77,13 @@ impl FrontendAssets {
 /// # Errors
 ///
 /// Returns `Err` if structural bounds, truncated entries, or invalid UTF-8 strings are detected.
-fn decode_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+fn decode_archive(bytes: &[u8]) -> Result<HashMap<String, Bytes>> {
     let mut cursor = 0;
     let mut files = HashMap::new();
 
     while cursor < bytes.len() {
         let path_len = read_u32(bytes, &mut cursor)? as usize;
-        let content_len = read_u64(bytes, &mut cursor)? as usize;
+        let content_len = usize::try_from(read_u64(bytes, &mut cursor)?).unwrap_or(usize::MAX);
 
         anyhow::ensure!(
             cursor + path_len <= bytes.len(),
@@ -91,7 +98,7 @@ fn decode_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
             cursor + content_len <= bytes.len(),
             "embedded frontend archive has truncated content for {path}"
         );
-        let content = bytes[cursor..cursor + content_len].to_vec();
+        let content = Bytes::copy_from_slice(&bytes[cursor..cursor + content_len]);
         cursor += content_len;
 
         files.insert(path, content);

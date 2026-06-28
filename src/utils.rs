@@ -56,14 +56,18 @@ pub fn is_valid_project_name(name: &str) -> bool {
 /// assert!(!is_valid_entrypoint("main.txt"));
 /// ```
 pub fn is_valid_entrypoint(entrypoint: &str) -> bool {
-    if entrypoint.is_empty() || entrypoint.len() > 256 || entrypoint.starts_with('.') {
+    if entrypoint.is_empty() || entrypoint.len() > 256 {
         return false;
     }
-    entrypoint
-        .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+    // First char must be alphanumeric or underscore — blocks `-main.tex` flag injection
+    let mut chars = entrypoint.chars();
+    let first = chars.next().unwrap();
+    if !first.is_alphanumeric() && first != '_' {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
         && !entrypoint.contains("..")
-        && entrypoint.ends_with(".tex")
+        && entrypoint.ends_with(".tex") // clippy::case_sensitive_file_extension_comparison: intentional — uppercase rejected by design
 }
 
 /// Checks if a file path is safe to be edited inside the project workspace.

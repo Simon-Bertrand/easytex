@@ -135,10 +135,10 @@ async fn preview_from_run(
     run: String,
     run_dir: PathBuf,
 ) -> Option<PreviewInfo> {
-    let pdf_path = run_dir.join(format!("{}.pdf", stem));
+    let pdf_path = run_dir.join(format!("{stem}.pdf"));
     let pdf_path = safe_artifact_path(project_dir, &pdf_path).await?;
 
-    let synctex_path = run_dir.join(format!("{}.synctex.gz", stem));
+    let synctex_path = run_dir.join(format!("{stem}.synctex.gz"));
     let synctex_path = if tokio::fs::metadata(&synctex_path).await.is_ok() {
         safe_artifact_path(project_dir, &synctex_path)
             .await
@@ -163,9 +163,9 @@ async fn legacy_preview(
     build_dir: &FsPath,
     stem: &str,
 ) -> Option<PreviewInfo> {
-    let pdf_path = build_dir.join(format!("{}.pdf", stem));
+    let pdf_path = build_dir.join(format!("{stem}.pdf"));
     let pdf_path = safe_artifact_path(project_dir, &pdf_path).await?;
-    let synctex_path = build_dir.join(format!("{}.synctex.gz", stem));
+    let synctex_path = build_dir.join(format!("{stem}.synctex.gz"));
     let synctex_path = if tokio::fs::metadata(&synctex_path).await.is_ok() {
         safe_artifact_path(project_dir, &synctex_path)
             .await
@@ -197,7 +197,7 @@ fn run_built_at_ms(run: &str) -> Option<u64> {
     let timestamp = run.strip_suffix("_S")?;
     let parsed = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%d-%H%M%S-%f").ok()?;
     let utc = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(parsed, chrono::Utc);
-    Some(utc.timestamp_millis().max(0) as u64)
+    Some(u64::try_from(utc.timestamp_millis().max(0)).unwrap_or(0))
 }
 
 /// Standard file metadata lookup returning last modified time as epoch milliseconds.
@@ -208,7 +208,7 @@ fn modified_at_ms(path: &FsPath) -> Option<u64> {
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
