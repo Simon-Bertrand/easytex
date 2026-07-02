@@ -19,7 +19,7 @@ use tracing::{debug, info, trace, warn};
 
 use super::extractors::ProjectDir;
 use super::session_log;
-use crate::artifacts::{latest_success_preview, success_previews};
+use crate::artifacts::{latest_success_preview, success_preview_by_run, success_previews};
 use crate::builder::run_build;
 use crate::config::read_cfg;
 use crate::dto::{BuildArtifactResponse, PreviewResponse};
@@ -91,14 +91,25 @@ pub async fn handle_preview(
     project: ProjectDir,
 ) -> Result<Response, AppError> {
     let (cfg, _) = read_cfg(&st.root, &project.name).await;
-    let Some(preview) = latest_success_preview(&project.dir, &cfg.entrypoint).await else {
+    let cached_run = {
+        let map = st.sessions.lock().await;
+        map.get(&project.name)
+            .and_then(|arc| arc.try_lock().ok())
+            .and_then(|sess| sess.last_success_run.clone())
+    };
+    let preview = if let Some(run) = cached_run.as_deref() {
+        success_preview_by_run(&project.dir, &cfg.entrypoint, run)
+            .await
+            .or(latest_success_preview(&project.dir, &cfg.entrypoint).await)
+    } else {
+        latest_success_preview(&project.dir, &cfg.entrypoint).await
+    };
+    let Some(preview) = preview else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let size = preview
-        .pdf_path
-        .metadata()
-        .ok()
-        .map_or(0, |metadata| metadata.len());
+    let size = tokio::fs::metadata(&preview.pdf_path)
+        .await
+        .map_or(0, |m| m.len());
 
     Ok(Json(PreviewResponse {
         run: preview.run,
@@ -114,134 +125,148 @@ pub async fn handle_list_builds(
     project: ProjectDir,
 ) -> Result<impl IntoResponse, AppError> {
     let (cfg, _) = read_cfg(&st.root, &project.name).await;
-    let builds = success_previews(&project.dir, &cfg.entrypoint)
-        .await
-        .into_iter()
-        .map(|preview| {
-            let size = preview
-                .pdf_path
-                .metadata()
-                .ok()
-                .map_or(0, |metadata| metadata.len());
-            BuildArtifactResponse {
-                run: preview.run,
-                built_at_ms: preview.built_at_ms,
-                pdf_size_bytes: size,
-            }
-        })
-        .collect::<Vec<_>>();
+    let previews = success_previews(&project.dir, &cfg.entrypoint).await;
+    let mut builds = Vec::with_capacity(previews.len());
+    for preview in previews {
+        let size = tokio::fs::metadata(&preview.pdf_path)
+            .await
+            .map_or(0, |m| m.len());
+        builds.push(BuildArtifactResponse {
+            run: preview.run,
+            built_at_ms: preview.built_at_ms,
+            pdf_size_bytes: size,
+        });
+    }
 
     Ok(Json(builds))
+}
+
+/// Installs a filesystem watcher on the project and spawns the rebuild loop.
+///
+/// Returns `Err(Response)` with a 500 if the OS watcher cannot be created or registered.
+async fn setup_watcher(
+    st: &AppState,
+    sess: &mut crate::state::Session,
+    name: &str,
+) -> Result<(), Response> {
+    let proj_dir = st
+        .root
+        .join(name)
+        .canonicalize()
+        .unwrap_or_else(|_| st.root.join(name));
+    let (cfg, _) = read_cfg(&st.root, name).await;
+    let has_preview = latest_success_preview(&proj_dir, &cfg.entrypoint)
+        .await
+        .is_some();
+
+    let (tx_ev, mut rx_ev) = tokio::sync::mpsc::channel(100);
+    let name_watcher = name.to_string();
+    let proj_dir_c = proj_dir.clone();
+    let tx_ev_c = tx_ev.clone();
+    let sess_tx_c = sess.tx.clone();
+
+    let watcher =
+        notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) => {
+                for path in ev.paths {
+                    if path.components().any(|c| c.as_os_str() == "build") {
+                        continue;
+                    }
+                    if extension_matches(&path, WATCH_EXTENSIONS) {
+                        trace!("File modified: {:?}", path);
+                        info!(
+                            "Watcher [{}]: Modification detected in {:?}",
+                            name_watcher,
+                            path.file_name().unwrap_or_default()
+                        );
+                        if let Ok(abs_path) = path.canonicalize() {
+                            if let Ok(rel_path) = abs_path.strip_prefix(&proj_dir_c) {
+                                let rel_str = rel_path.to_string_lossy().to_string();
+                                debug!("Broadcasting file_changed for {rel_str}");
+                                let _ = sess_tx_c.send(events::file_changed(rel_str));
+                            }
+                        }
+                        let _ = tx_ev_c.try_send(());
+                        break;
+                    }
+                }
+            }
+            Err(e) => warn!("File watcher error for {name_watcher}: {e}"),
+        });
+
+    let Ok(mut w) = watcher else {
+        warn!("Failed to create file watcher for {name}");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    };
+    if let Err(e) = w.watch(&proj_dir, RecursiveMode::Recursive) {
+        warn!("Failed to watch {}: {e}", proj_dir.display());
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    sess.watcher = Some(Box::new(w));
+
+    let st_c = st.clone();
+    let name_c = name.to_string();
+    sess.watcher_task = Some(tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if has_preview {
+            info!("Skipping initial build for {name_c} — recent preview exists");
+        } else {
+            info!("Initial build triggered for {name_c}");
+            run_build(st_c.clone(), name_c.clone(), BuildPriority::Auto, "Initial Build").await;
+        }
+        while rx_ev.recv().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while rx_ev.try_recv().is_ok() {}
+            info!("Auto-build triggered for {name_c}");
+            run_build(st_c.clone(), name_c.clone(), BuildPriority::Auto, "Auto-Build").await;
+        }
+    }));
+    Ok(())
 }
 
 /// `GET /events/:name` — Server-Sent Events stream of live compile logs.
 ///
 /// Lazily installs a filesystem watcher on first connection, which triggers an
 /// initial build and subsequent debounced incremental rebuilds on file changes.
-#[allow(clippy::too_many_lines, clippy::used_underscore_binding)]
 pub async fn sse_handler(Path(name): Path<String>, State(st): State<AppState>) -> Response {
     if safe_path(&st.root, &name).is_none() {
-        warn!("SSE connection rejected - invalid project: {}", name);
+        warn!("SSE connection rejected - invalid project: {name}");
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    info!("SSE connection established for project: {}", name);
+    info!("SSE connection established for project: {name}");
 
     let sess_arc = get_or_create_session(&st, &name).await;
     let mut sess = sess_arc.lock().await;
 
-    if sess._watcher.is_none() {
-        debug!("Setting up file watcher for {}", name);
-
-        let (tx_ev, mut rx_ev) = tokio::sync::mpsc::channel(100);
-        let proj_dir = st
-            .root
-            .join(&name)
-            .canonicalize()
-            .unwrap_or_else(|_| st.root.join(&name));
-        let st_c = st.clone();
-        let name_c = name.clone();
-        let name_watcher = name.clone();
-        let proj_dir_c = proj_dir.clone();
-        let tx_ev_c = tx_ev.clone();
-        let sess_tx_c = sess.tx.clone();
-
-        let watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
-                Ok(ev) => {
-                    for path in ev.paths {
-                        if path.components().any(|c| c.as_os_str() == "build") {
-                            continue;
-                        }
-                        if extension_matches(&path, WATCH_EXTENSIONS) {
-                            trace!("File modified: {:?}", path);
-                            info!(
-                                "Watcher [{}]: Modification detected in {:?}",
-                                name_watcher,
-                                path.file_name().unwrap_or_default()
-                            );
-
-                            if let Ok(abs_path) = path.canonicalize() {
-                                if let Ok(rel_path) = abs_path.strip_prefix(&proj_dir_c) {
-                                    let rel_str = rel_path.to_string_lossy().to_string();
-                                    debug!("Broadcasting file_changed for {}", rel_str);
-                                    let _ = sess_tx_c.send(events::file_changed(rel_str));
-                                }
-                            }
-
-                            let _ = tx_ev_c.try_send(());
-                            break;
-                        }
-                    }
-                }
-                Err(e) => warn!("File watcher error for {}: {}", name_watcher, e),
-            });
-        let Ok(mut w) = watcher else {
-            warn!("Failed to create file watcher for {}", name);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        };
-        if let Err(e) = w.watch(&proj_dir, RecursiveMode::Recursive) {
-            warn!("Failed to watch {}: {}", proj_dir.display(), e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    if sess.watcher.is_none() {
+        debug!("Setting up file watcher for {name}");
+        if let Err(resp) = setup_watcher(&st, &mut sess, &name).await {
+            return resp;
         }
-        sess._watcher = Some(Box::new(w));
-
-        // Spawn the watcher loop and keep the JoinHandle so shutdown can abort it.
-        let watcher_handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            info!("Initial build triggered for {}", name_c);
-            run_build(
-                st_c.clone(),
-                name_c.clone(),
-                BuildPriority::Auto,
-                "Initial Build",
-            )
-            .await;
-
-            while rx_ev.recv().await.is_some() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                while rx_ev.try_recv().is_ok() {}
-                info!("Auto-build triggered for {}", name_c);
-                run_build(st_c.clone(), name_c.clone(), BuildPriority::Auto, "Auto-Build").await;
-            }
-        });
-        sess.watcher_task = Some(watcher_handle);
     }
 
     let tx = sess.tx.clone();
     drop(sess);
 
     let mut rx = tx.subscribe();
+    let mut shutdown_rx = st.shutdown.subscribe();
     let stream = async_stream::stream! {
         debug!("SSE stream started for {}", name);
         loop {
-            match rx.recv().await {
-                Ok(msg) => yield Ok::<Event, std::convert::Infallible>(Event::default().data(msg)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    warn!("SSE message lag detected for {}", name);
+            tokio::select! {
+                result = rx.recv() => match result {
+                    Ok(msg) => yield Ok::<Event, std::convert::Infallible>(Event::default().data(msg)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        warn!("SSE message lag detected for {}", name);
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        info!("SSE stream closed for {}", name);
+                        break;
+                    },
                 },
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    info!("SSE stream closed for {}", name);
+                _ = shutdown_rx.changed() => {
+                    info!("SSE stream closing due to server shutdown for {}", name);
                     break;
                 },
             }

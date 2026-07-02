@@ -36,10 +36,10 @@ pub async fn handle_status(
     let map = st.sessions.lock().await;
     let status = if let Some(sess_arc) = map.get(&project.name) {
         if let Ok(sess) = sess_arc.try_lock() {
-            if sess.process.is_some() {
-                "building"
-            } else {
-                "idle"
+            match sess.build.as_ref() {
+                Some(ctx) if ctx.process.is_some() => "building",
+                Some(_) => "queued",
+                None => "idle",
             }
         } else {
             "locked"
@@ -58,7 +58,7 @@ pub async fn handle_create(
     ValidProjectName(name): ValidProjectName,
 ) -> Result<impl IntoResponse, AppError> {
     let p = st.root.join(&name);
-    if p.exists() {
+    if tokio::fs::metadata(&p).await.is_ok() {
         return Err(AppError::Conflict("Project already exists".into()));
     }
     let tmp = st

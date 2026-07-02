@@ -16,8 +16,8 @@ use crate::events;
 use crate::fs_safety;
 use crate::process;
 use crate::state::{
-    cancel_build, get_or_create_session, record_build_history, AppState, BuildHistoryEntry,
-    BuildPriority, BuildStatus, Session,
+    cancel_build, get_or_create_session, record_build_history, AppState, BuildContext,
+    BuildHistoryEntry, BuildPriority, BuildStatus, Session,
 };
 use crate::utils::{
     is_valid_entrypoint, is_valid_project_name, rand_hex_string, safe_project_file,
@@ -81,7 +81,7 @@ pub async fn get_word_count(proj_dir: &FsPath, entrypoint: &str) -> u32 {
                     if !sub.to_ascii_lowercase().ends_with(".tex") {
                         sub.push_str(".tex");
                     }
-                    if let Some(sub_path) = safe_project_file(proj_dir, &sub) {
+                    if let Some(sub_path) = safe_project_file(proj_dir, &sub).await {
                         stack.push(sub_path);
                     }
                     search_pos = start + end + 1;
@@ -159,14 +159,20 @@ fn diagnostic_from_log_line(line: &str, level: &str) -> Option<events::Diagnosti
     let mut message = line.trim().to_string();
 
     let parts = line.splitn(4, ':').collect::<Vec<_>>();
-    if parts.len() >= 3 && parts[0].to_ascii_lowercase().ends_with(".tex") && parts[1].parse::<u32>().is_ok() {
-        file = Some(parts[0].to_string());
-        line_no = Some(parts[1].parse::<u32>().unwrap_or(1));
-        if parts.len() == 4 && parts[2].parse::<u32>().is_ok() {
-            column = Some(parts[2].parse::<u32>().unwrap_or(1));
-            message = parts[3].trim().to_string();
-        } else {
-            message = parts[2..].join(":").trim().to_string();
+    if parts.len() >= 3 && parts[0].to_ascii_lowercase().ends_with(".tex") {
+        if let Ok(ln) = parts[1].parse::<u32>() {
+            file = Some(parts[0].to_string());
+            line_no = Some(ln);
+            if parts.len() == 4 {
+                if let Ok(col) = parts[2].parse::<u32>() {
+                    column = Some(col);
+                    message = parts[3].trim().to_string();
+                } else {
+                    message = parts[2..].join(":").trim().to_string();
+                }
+            } else {
+                message = parts[2].trim().to_string();
+            }
         }
     }
 
@@ -204,23 +210,26 @@ fn history_entry(
     }
 }
 
-/// Scoped RAII guard tracking active compilation tasks.
-///
-/// Automatically resets execution status tags inside the session lock upon completion or thread panic.
+/// Scoped RAII guard that resets the session's build state and emits a final
+/// `Idle` SSE event when the compilation task finishes or is aborted.
 pub struct BuildGuard {
     sess_arc: Arc<Mutex<Session>>,
     generation: u64,
+    tx: broadcast::Sender<String>,
 }
 
 impl Drop for BuildGuard {
     fn drop(&mut self) {
         let sess_arc = self.sess_arc.clone();
         let generation = self.generation;
+        let tx = self.tx.clone();
         tokio::spawn(async move {
             let mut s = sess_arc.lock().await;
             if s.build_generation == generation {
-                s.process = None;
-                s.current_priority = None;
+                s.build = None;
+                drop(s);
+                // Unblock any UI still showing "Building" after an abort or error.
+                let _ = tx.send(events::status("Idle"));
             }
         });
     }
@@ -317,10 +326,10 @@ async fn finalize_run_dir(
     timestamp: &str,
     suffix: char,
 ) -> (String, std::path::PathBuf) {
-    let mut run_id = format!("{}_{}", timestamp, suffix);
+    let mut run_id = format!("{timestamp}_{suffix}");
     let mut final_dir = runs_base_dir.join(&run_id);
-    if final_dir.exists() {
-        run_id = format!("{}-{}_{}", timestamp, rand_hex_string(6), suffix);
+    if tokio::fs::metadata(&final_dir).await.is_ok() {
+        run_id = format!("{}-{}_{suffix}", timestamp, rand_hex_string(6));
         final_dir = runs_base_dir.join(&run_id);
     }
 
@@ -390,7 +399,9 @@ async fn run_cmd(
                     }
                     return CommandOutcome::Failed;
                 }
-                sess.process = tracked_process;
+                if let Some(ctx) = &mut sess.build {
+                    ctx.process = tracked_process;
+                }
                 sess.last_accessed = Instant::now();
             }
 
@@ -433,7 +444,7 @@ async fn run_cmd(
                     let process = {
                         let mut sess = sess_arc.lock().await;
                         if sess.build_generation == generation {
-                            sess.process.take()
+                            sess.build.as_mut().and_then(|ctx| ctx.process.take())
                         } else {
                             None
                         }
@@ -452,7 +463,9 @@ async fn run_cmd(
             {
                 let mut sess = sess_arc.lock().await;
                 if sess.build_generation == generation {
-                    sess.process = None;
+                    if let Some(ctx) = &mut sess.build {
+                        ctx.process = None;
+                    }
                     sess.last_accessed = Instant::now();
                 }
             }
@@ -498,13 +511,13 @@ async fn prepare_run_dir(
         if let Ok(mut entries) = tokio::fs::read_dir(&prev_run_dir).await {
             let _ = tokio::fs::create_dir_all(&run_dir).await;
             while let Ok(Some(entry)) = entries.next_entry().await {
+                let Ok(ft) = entry.file_type().await else { continue };
+                if !ft.is_file() { continue; }
                 let path = entry.path();
-                if path.is_file() {
-                    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-                        if ext != "pdf" {
-                            let target = run_dir.join(entry.file_name());
-                            let _ = tokio::fs::copy(&path, &target).await;
-                        }
+                if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                    if ext != "pdf" {
+                        let target = run_dir.join(entry.file_name());
+                        let _ = tokio::fs::copy(&path, &target).await;
                     }
                 }
             }
@@ -543,6 +556,56 @@ async fn prepare_run_dir(
     Ok(run_dir)
 }
 
+/// Encapsulates the differences between Tectonic and latexmk so `execute_build`
+/// can dispatch through a single call without duplicated `#[cfg]` blocks.
+trait BuildBackend {
+    fn display_name(&self) -> &'static str;
+    fn build_command(&self, proj_dir: &FsPath, run_dir: &FsPath, entrypoint: &str, allow_shell_escape: bool) -> Command;
+}
+
+#[cfg(not(feature = "latexmk"))]
+struct TectonicBackend;
+#[cfg(not(feature = "latexmk"))]
+impl BuildBackend for TectonicBackend {
+    fn display_name(&self) -> &'static str { "Tectonic" }
+    fn build_command(&self, proj_dir: &FsPath, run_dir: &FsPath, entrypoint: &str, _allow_shell_escape: bool) -> Command {
+        let mut cmd = Command::new("tectonic");
+        cmd.args(["-X", "compile", entrypoint, "--synctex", "--outdir", &run_dir.to_string_lossy()])
+            .current_dir(proj_dir);
+        cmd
+    }
+}
+
+#[cfg(feature = "latexmk")]
+struct LatexmkBackend;
+#[cfg(feature = "latexmk")]
+impl BuildBackend for LatexmkBackend {
+    fn display_name(&self) -> &'static str { "Latexmk" }
+    fn build_command(&self, proj_dir: &FsPath, run_dir: &FsPath, entrypoint: &str, allow_shell_escape: bool) -> Command {
+        let mut cmd = Command::new("texfot");
+        cmd.args([
+            "latexmk", "-pdf", "-interaction=nonstopmode", "-synctex=1",
+            "-file-line-error", "-recorder", "-f",
+            &format!("-outdir={}", run_dir.to_string_lossy()),
+            entrypoint,
+        ])
+        .current_dir(proj_dir);
+        if allow_shell_escape {
+            cmd.arg("-shell-escape");
+        }
+        cmd.env("TEXINPUTS", format!("{}:{}/build:", proj_dir.display(), proj_dir.display()));
+        cmd
+    }
+}
+
+/// Selects the active `BuildBackend` at compile time via the `latexmk` feature flag.
+fn active_backend() -> &'static dyn BuildBackend {
+    #[cfg(not(feature = "latexmk"))]
+    return &TectonicBackend;
+    #[cfg(feature = "latexmk")]
+    return &LatexmkBackend;
+}
+
 /// Runs the LaTeX compilation engine (Tectonic or latexmk) followed by optional
 /// `texloganalyser` warning extraction, returning the compiler's outcome.
 #[allow(clippy::too_many_arguments)]
@@ -561,55 +624,15 @@ async fn execute_build(
     let _ = tx.send(events::log("dim", format!("Building {entrypoint}...")));
     debug!("Compilation engine starting");
 
-    #[cfg(not(feature = "latexmk"))]
-    let build_outcome = {
-        let _ = allow_shell_escape;
-        info!("Using Tectonic engine");
-        let _ = tx.send(events::log("dim", "Tectonic engine active..."));
-        let mut cmd = Command::new("tectonic");
-        cmd.args([
-            "-X",
-            "compile",
-            entrypoint,
-            "--synctex",
-            "--outdir",
-            &run_dir.to_string_lossy(),
-        ])
-        .current_dir(proj_dir);
-        run_cmd(&mut cmd, tx, sess_arc, timeout, generation).await
-    };
-
-    #[cfg(feature = "latexmk")]
-    let build_outcome = {
-        info!("Using Latexmk fallback");
-        let _ = tx.send(events::log(
-            "warn",
-            "Latexmk feature active. Using Latexmk fallback...",
-        ));
-        let mut cmd = Command::new("texfot");
-        cmd.args([
-            "latexmk",
-            "-pdf",
-            "-interaction=nonstopmode",
-            "-synctex=1",
-            "-file-line-error",
-            "-recorder",
-            "-f",
-            &format!("-outdir={}", run_dir.to_string_lossy()),
-            entrypoint,
-        ])
-        .current_dir(proj_dir);
-        if allow_shell_escape {
-            cmd.arg("-shell-escape");
-        }
-
-        let texinputs = format!("{}:{}/build:", proj_dir.display(), proj_dir.display());
-        cmd.env("TEXINPUTS", texinputs);
-        run_cmd(&mut cmd, tx, sess_arc, timeout, generation).await
-    };
+    let backend = active_backend();
+    info!("Using {} engine", backend.display_name());
+    let _ = tx.send(events::log("dim", format!("{} engine active...", backend.display_name())));
+    let mut cmd = backend.build_command(proj_dir, run_dir, entrypoint, allow_shell_escape);
+    let build_outcome = run_cmd(&mut cmd, tx, sess_arc, timeout, generation).await;
 
     let log_file = run_dir.join(format!("{stem}.log"));
-    if log_file.exists() && capabilities.log_analysis {
+    let log_file_exists = tokio::fs::metadata(&log_file).await.is_ok();
+    if log_file_exists && capabilities.log_analysis {
         debug!("Analyzing build warnings");
         let mut analyzer = Command::new("texloganalyser");
         analyzer
@@ -617,7 +640,7 @@ async fn execute_build(
             .current_dir(proj_dir);
         let _ = tx.send(events::log("dim", "Analyzing warnings..."));
         let _ = run_cmd(&mut analyzer, tx, sess_arc, timeout, generation).await;
-    } else if log_file.exists() {
+    } else if log_file_exists {
         debug!("Skipping texloganalyser because it is not installed");
     }
 
@@ -707,6 +730,8 @@ async fn finalize_build(
     entrypoint: &str,
     pdf_path: &FsPath,
     tx: &broadcast::Sender<String>,
+    sess_arc: &Arc<Mutex<Session>>,
+    generation: u64,
 ) -> BuildStatus {
     let status = outcome.build_status();
 
@@ -778,6 +803,14 @@ async fn finalize_build(
         info!("Build history updated");
     }
 
+    // Cache the run id in the session so PDF/preview requests don't re-scan the fs.
+    {
+        let mut sess = sess_arc.lock().await;
+        if sess.build_generation == generation {
+            sess.last_success_run = Some(final_run_id.clone());
+        }
+    }
+
     // Clean old runs in the background.
     let proj_dir_c = proj_dir.to_path_buf();
     tokio::spawn(async move {
@@ -815,9 +848,9 @@ pub async fn run_build(
     let sess_arc = get_or_create_session(&state, &name).await;
     let mut sess = sess_arc.lock().await;
 
-    // Check if we should cancel the running build:
-    if let Some(curr_prio) = sess.current_priority {
-        if priority < curr_prio {
+    // Discard lower-priority requests when a higher-priority build is already running.
+    if let Some(ctx) = &sess.build {
+        if priority < ctx.priority {
             debug!(
                 "Discarding lower priority build request [{}] for {} since a higher priority build is running.",
                 label, name
@@ -829,7 +862,6 @@ pub async fn run_build(
     cancel_build(&mut sess).await;
     sess.build_generation = sess.build_generation.saturating_add(1);
     let generation = sess.build_generation;
-    sess.current_priority = Some(priority);
 
     let (cfg, raw_cfg) = read_cfg(&state.root, &name).await;
 
@@ -843,7 +875,6 @@ pub async fn run_build(
             ),
         ));
         let _ = sess.tx.send(events::status("Error"));
-        sess.current_priority = None;
         if let Err(e) =
             record_build_history(&state, history_entry(&name, label, 0.0, BuildStatus::Error)).await
         {
@@ -864,12 +895,14 @@ pub async fn run_build(
     let timeout_duration = Duration::from_secs(state.config.build_timeout_mins * 60);
 
     let run_timestamp = run_timestamp();
-    let pending_run_id = format!("{}_P", run_timestamp);
+    let pending_run_id = format!("{run_timestamp}_P");
+    let tx_for_guard = sess.tx.clone();
 
-    sess.task = Some(tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _guard = BuildGuard {
             sess_arc: sess_arc_c.clone(),
             generation,
+            tx: tx_for_guard,
         };
 
         debug!("Waiting for build semaphore");
@@ -936,7 +969,7 @@ pub async fn run_build(
         // 3. On success, verify SyncTeX output and compress the PDF if enabled.
         if outcome == CommandOutcome::Success {
             let synctex_path = run_dir.join(format!("{stem}.synctex.gz"));
-            if synctex_path.exists() {
+            if tokio::fs::metadata(&synctex_path).await.is_ok() {
                 debug!("SyncTeX data ready: {}", synctex_path.display());
             } else {
                 warn!("SyncTeX data missing for {}", name);
@@ -974,6 +1007,8 @@ pub async fn run_build(
             &entrypoint,
             &pdf_path,
             &tx,
+            &sess_arc_c,
+            generation,
         )
         .await;
 
@@ -982,7 +1017,12 @@ pub async fn run_build(
             name,
             final_status.as_str()
         );
-    }));
+    });
+    sess.build = Some(BuildContext {
+        task,
+        process: None,
+        priority,
+    });
 }
 
 #[cfg(test)]

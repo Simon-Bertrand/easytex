@@ -14,7 +14,7 @@ use super::extractors::ValidProjectName;
 use super::project_count;
 use crate::dto::AdminMetricsResponse;
 use crate::errors::{ok_json, AppError};
-use crate::state::{cancel_build, AppState};
+use crate::state::{cancel_session, AppState};
 use crate::utils::html_escape;
 
 /// `GET /admin` — renders the server-side administrative HTML dashboard.
@@ -25,7 +25,7 @@ pub async fn admin_dashboard(State(state): State<AppState>) -> impl IntoResponse
         if let Ok(sess) = sess_arc.try_lock() {
             session_info.push(serde_json::json!({
                 "name": name,
-                "pid": sess.process.as_ref().map(crate::process::RunningProcess::pid),
+                "pid": sess.build.as_ref().and_then(|ctx| ctx.process.as_ref()).map(crate::process::RunningProcess::pid),
                 "age": std::time::Instant::now().duration_since(sess.last_accessed).as_secs(),
             }));
         }
@@ -110,7 +110,7 @@ pub async fn admin_metrics(State(state): State<AppState>) -> impl IntoResponse {
     let mut active_builds = 0usize;
     for session in session_arcs {
         if let Ok(session) = session.try_lock() {
-            if session.process.is_some() {
+            if session.build.as_ref().is_some_and(|ctx| ctx.process.is_some()) {
                 active_builds += 1;
             }
         }
@@ -134,14 +134,13 @@ pub async fn admin_kill(
     State(state): State<AppState>,
     ValidProjectName(name): ValidProjectName,
 ) -> Result<impl IntoResponse, AppError> {
-    let mut map = state.sessions.lock().await;
-    if let Some(sess_arc) = map.remove(&name) {
-        info!("Killing build session for {}", name);
-        let mut sess = sess_arc.lock().await;
-        cancel_build(&mut sess).await;
-        info!("Build process terminated for {}", name);
+    let sess_arc = state.sessions.lock().await.remove(&name);
+    if let Some(sess_arc) = sess_arc {
+        info!("Killing build session for {name}");
+        cancel_session(&mut *sess_arc.lock().await).await;
+        info!("Session terminated for {name}");
     } else {
-        debug!("No active session to kill for {}", name);
+        debug!("No active session to kill for {name}");
     }
     Ok(ok_json())
 }

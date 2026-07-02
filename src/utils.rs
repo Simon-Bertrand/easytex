@@ -98,19 +98,22 @@ pub fn is_editable_project_file(path: &str) -> bool {
 ///
 /// First checks `is_editable_project_file`, then canonicalizes parent paths and asserts that the
 /// final absolute path starts with the project directory's root. Returns `None` on traversal attempts.
-pub fn safe_project_file(project_dir: &FsPath, relative_path: &str) -> Option<PathBuf> {
+pub async fn safe_project_file(project_dir: &FsPath, relative_path: &str) -> Option<PathBuf> {
     if !is_editable_project_file(relative_path) {
         tracing::warn!("Rejected unsafe project file path: {}", relative_path);
         return None;
     }
 
-    let root = project_dir.canonicalize().ok()?;
+    let root = tokio::fs::canonicalize(project_dir).await.ok()?;
     let candidate = root.join(relative_path);
-    let mut ancestor = candidate.parent()?;
-    while !ancestor.exists() {
+    let mut ancestor: &FsPath = candidate.parent()?;
+    loop {
+        if tokio::fs::metadata(ancestor).await.is_ok() {
+            break;
+        }
         ancestor = ancestor.parent()?;
     }
-    let ancestor = ancestor.canonicalize().ok()?;
+    let ancestor = tokio::fs::canonicalize(ancestor).await.ok()?;
     if ancestor.starts_with(&root) {
         Some(candidate)
     } else {
@@ -175,18 +178,24 @@ pub fn safe_path(root: &FsPath, name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Generates a pseudo-random hex string of specified length using system nanosecond timestamp.
+/// Generates a pseudo-random hex string of the requested length.
+///
+/// Mixes nanosecond timestamp, PID, and a stack address to reduce predictability
+/// when used for temp-file naming where collisions would be annoying but not fatal.
 pub fn rand_hex_string(len: usize) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let s = format!("{:x}", nanos);
-    if s.len() > len {
+    let pid = u128::from(std::process::id());
+    let stack_addr = &nanos as *const u128 as usize as u128;
+    let mixed = nanos ^ (pid.wrapping_shl(32)) ^ (stack_addr.wrapping_shr(4));
+    let s = format!("{mixed:x}");
+    if s.len() >= len {
         s[s.len() - len..].to_string()
     } else {
-        s
+        format!("{s:0>len$}")
     }
 }
 

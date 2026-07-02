@@ -34,15 +34,18 @@ use axum::{
 };
 
 use crate::events;
-use crate::state::{get_or_create_session, AppState};
+use crate::state::AppState;
 use crate::utils::is_valid_project_name;
 
 use middleware::{admin_auth_middleware, auth_middleware, csrf_middleware, write_guard_middleware};
 
-/// Sends a log string to the active broadcast channel of a specific project session.
+/// Sends a log string to an existing session's SSE channel. No-ops if no session exists,
+/// avoiding ghost sessions from operations on projects with no open editor.
 pub(crate) async fn session_log(state: &AppState, name: &str, lvl: &str, message: impl Into<String>) {
-    let sess = get_or_create_session(state, name).await;
-    let _ = sess.lock().await.tx.send(events::log(lvl, message.into()));
+    let map = state.sessions.lock().await;
+    if let Some(arc) = map.get(name) {
+        let _ = arc.lock().await.tx.send(events::log(lvl, message.into()));
+    }
 }
 
 /// Returns the sorted list of valid project names present under the workspace root.
@@ -50,14 +53,15 @@ pub(crate) async fn project_names(st: &AppState) -> Vec<String> {
     let mut items = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&st.root).await {
         while let Ok(Some(e)) = rd.next_entry().await {
-            if e.path().is_dir() && e.path().join("EasyTex.toml").exists() {
-                if let Some(n) = e
-                    .file_name()
-                    .to_str()
-                    .filter(|name| is_valid_project_name(name))
-                {
-                    items.push(n.to_string());
-                }
+            let Ok(ft) = e.file_type().await else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            if tokio::fs::metadata(e.path().join("EasyTex.toml")).await.is_err() {
+                continue;
+            }
+            if let Some(n) = e.file_name().to_str().filter(|n| is_valid_project_name(n)) {
+                items.push(n.to_string());
             }
         }
     }
@@ -67,7 +71,22 @@ pub(crate) async fn project_names(st: &AppState) -> Vec<String> {
 
 /// Counts the number of recognized project directories under the workspace root.
 pub(crate) async fn project_count(st: &AppState) -> usize {
-    project_names(st).await.len()
+    let mut count = 0;
+    if let Ok(mut rd) = tokio::fs::read_dir(&st.root).await {
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let Ok(ft) = e.file_type().await else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            if tokio::fs::metadata(e.path().join("EasyTex.toml")).await.is_err() {
+                continue;
+            }
+            if e.file_name().to_str().is_some_and(is_valid_project_name) {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Builds the complete, typed Axum router for the `EasyTex` HTTP API.
@@ -191,7 +210,7 @@ mod tests {
             history_path: tmp.path().join("history.json"),
             capabilities: crate::capabilities::RuntimeCapabilities::detect(false),
             frontend_assets: Arc::new(crate::frontend_assets::FrontendAssets::load().unwrap()),
-            cleanup_task: Arc::new(Mutex::new(None)),
+            cleanup_task: Arc::new(std::sync::OnceLock::new()),
             shutdown: Arc::new(shutdown_tx),
         };
         // Keep the temp dir alive for the lifetime of the test by leaking it; tests are short-lived.

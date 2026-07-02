@@ -12,8 +12,8 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -45,7 +45,7 @@ pub struct AppState {
     /// Frontend bundle decompressed once from the embedded archive at process startup.
     pub frontend_assets: Arc<FrontendAssets>,
     /// Handle to the background cleanup task so it can be aborted on shutdown.
-    pub cleanup_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub cleanup_task: Arc<std::sync::OnceLock<tokio::task::JoinHandle<()>>>,
     /// Broadcast channel signalling a graceful shutdown to interested background tasks.
     pub shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -124,36 +124,49 @@ pub enum BuildPriority {
     Manual = 1,
 }
 
+/// Groups all active build task state so the three related fields cannot diverge.
+///
+/// `Session::build` is `None` when idle and `Some(BuildContext)` while queued or
+/// compiling. This makes it impossible for `task`, `process`, and `priority` to
+/// disagree — taking `build` atomically via `Option::take` is the only way to
+/// cancel a build.
+pub struct BuildContext {
+    /// Background task handle for the compilation pipeline.
+    pub task: tokio::task::JoinHandle<()>,
+    /// OS process handle; `None` while still waiting for the build semaphore.
+    pub process: Option<RunningProcess>,
+    /// Priority at which this build was scheduled.
+    pub priority: BuildPriority,
+}
+
 /// An active project session tracking build execution, file watchers, and SSE log subscribers.
 pub struct Session {
     /// Stream transmitter broadcasting compile outputs to listening browsers.
     pub tx: broadcast::Sender<String>,
-    /// Active spawn handle managing LaTeX background compilation.
-    pub task: Option<tokio::task::JoinHandle<()>>,
-    /// Tracked compiler process tree, including native OS cancellation handles.
-    pub process: Option<RunningProcess>,
+    /// Unified build state: `None` = idle, `Some` = queued or actively building.
+    pub build: Option<BuildContext>,
     /// Operating system directory file watcher monitoring workspace changes.
-    pub _watcher: Option<Box<dyn notify::Watcher + Send>>,
+    pub watcher: Option<Box<dyn notify::Watcher + Send>>,
     /// Absolute instant when the session last performed API work. Used for TTL calculations.
     pub last_accessed: Instant,
-    /// Current priority of the running compilation task.
-    pub current_priority: Option<BuildPriority>,
     /// Monotonic token used to avoid stale build tasks clearing newer session state.
     pub build_generation: u64,
     /// Optional join handle for the file-watcher background task so it can be aborted on shutdown.
     pub watcher_task: Option<tokio::task::JoinHandle<()>>,
+    /// Cached run-id of the last successful build, avoiding a filesystem scan on every PDF request.
+    pub last_success_run: Option<String>,
 }
 
-/// Securely terminates any active subprocesses related to the build.
+/// Securely terminates any active build — aborts the task and kills the process tree atomically.
 pub async fn cancel_build(sess: &mut Session) {
-    if let Some(h) = sess.task.take() {
-        h.abort();
+    if let Some(ctx) = sess.build.take() {
+        ctx.task.abort();
         debug!("Aborted build task");
-    }
-    if let Some(process) = sess.process.take() {
-        info!("Terminating process tree for PID: {}", process.pid());
-        process.terminate().await;
-        debug!("Process terminated");
+        if let Some(process) = ctx.process {
+            info!("Terminating process tree for PID: {}", process.pid());
+            process.terminate().await;
+            debug!("Process terminated");
+        }
     }
 }
 
@@ -172,48 +185,35 @@ pub async fn cancel_session(sess: &mut Session) {
     }
     // Drop/stop the filesystem watcher instance if present to ensure any native
     // threads are released and do not keep the process alive.
-    if let Some(_w) = sess._watcher.take() {
-        debug!("Dropping notify watcher instance");
-        drop(_w);
+    if sess.watcher.take().is_some() {
+        debug!("Dropped notify watcher instance");
     }
 }
 
 /// Obtains an existing active session, or constructs a new telemetry and watch channel.
 pub async fn get_or_create_session(state: &AppState, name: &str) -> Arc<Mutex<Session>> {
     let mut map = state.sessions.lock().await;
-    let is_new = !map.contains_key(name);
-
-    let sess = map
-        .entry(name.to_string())
+    map.entry(name.to_string())
         .or_insert_with(|| {
+            debug!("Creating new session for {name}");
             let (tx, _) = broadcast::channel(2048);
-            let now = Instant::now();
-            if is_new {
-                debug!("Creating new session for {}", name);
-            }
             Arc::new(Mutex::new(Session {
                 tx,
-                task: None,
-                process: None,
-                _watcher: None,
+                build: None,
+                watcher: None,
                 watcher_task: None,
-                last_accessed: now,
-                current_priority: None,
+                last_accessed: Instant::now(),
                 build_generation: 0,
+                last_success_run: None,
             }))
         })
-        .clone();
-
-    if !is_new {
-        debug!("Reusing existing session for {}", name);
-    }
-    sess
+        .clone()
 }
 
 /// Asynchronously loads build history data from the designated storage path.
 ///
 /// Automatically handles corruption by moving problematic files aside and constructing a fresh vector.
-pub async fn load_build_history(path: &PathBuf) -> Vec<BuildHistoryEntry> {
+pub async fn load_build_history(path: &Path) -> Vec<BuildHistoryEntry> {
     match tokio::fs::read_to_string(path).await {
         Ok(raw) => match serde_json::from_str::<Vec<BuildHistoryEntry>>(&raw) {
             Ok(mut history) => {
@@ -238,7 +238,7 @@ pub async fn load_build_history(path: &PathBuf) -> Vec<BuildHistoryEntry> {
 }
 
 /// Asynchronously saves build history records to disk using an atomic rename sequence.
-pub async fn save_build_history(path: &PathBuf, history: &[BuildHistoryEntry]) -> Result<()> {
+pub async fn save_build_history(path: &Path, history: &[BuildHistoryEntry]) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -276,63 +276,63 @@ fn prune_build_history(history: &mut Vec<BuildHistoryEntry>) {
     if history.len() <= MAX_BUILD_HISTORY_ENTRIES {
         return;
     }
-
-    let success_indices = history
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| (entry.status == "Success").then_some(index))
-        .collect::<Vec<_>>();
-    let required_successes = MIN_SUCCESS_HISTORY_ENTRIES.min(success_indices.len());
-
-    let mut keep = HashSet::new();
-    for index in success_indices.into_iter().rev().take(required_successes) {
-        keep.insert(index);
+    let mut keep = vec![false; history.len()];
+    // Protect the most recent MIN_SUCCESS_HISTORY_ENTRIES successes.
+    let mut saved = 0;
+    for (i, e) in history.iter().enumerate().rev() {
+        if e.status == "Success" && saved < MIN_SUCCESS_HISTORY_ENTRIES {
+            keep[i] = true;
+            saved += 1;
+        }
     }
-
-    for index in (0..history.len()).rev() {
-        if keep.len() >= MAX_BUILD_HISTORY_ENTRIES {
+    // Fill remaining capacity with the most recent entries.
+    let mut total = saved;
+    for i in (0..history.len()).rev() {
+        if total >= MAX_BUILD_HISTORY_ENTRIES {
             break;
         }
-        keep.insert(index);
+        if !keep[i] {
+            keep[i] = true;
+            total += 1;
+        }
     }
-
-    let next = history
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| keep.contains(&index).then_some(entry.clone()))
-        .collect();
-    *history = next;
+    let mut ki = keep.into_iter();
+    history.retain(|_| ki.next().unwrap_or(false));
 }
 
 /// Periodically triggered routine identifying and reclaiming expired idle sessions.
 pub async fn cleanup_expired_sessions(state: &AppState, ttl_secs: u64) {
-    let mut map = state.sessions.lock().await;
-    let now = Instant::now();
     let ttl = Duration::from_secs(ttl_secs);
+    let now = Instant::now();
 
-    let mut to_remove = Vec::new();
-    for (name, sess_arc) in map.iter() {
-        if let Ok(sess) = sess_arc.try_lock() {
-            if now.duration_since(sess.last_accessed) > ttl {
-                to_remove.push(name.clone());
-            }
+    let (to_cancel, remaining) = {
+        let mut map = state.sessions.lock().await;
+        let expired: Vec<String> = map
+            .iter()
+            .filter_map(|(name, arc)| {
+                arc.try_lock()
+                    .ok()
+                    .filter(|sess| now.duration_since(sess.last_accessed) > ttl)
+                    .map(|_| name.clone())
+            })
+            .collect();
+        if !expired.is_empty() {
+            info!("Cleaning {} expired sessions", expired.len());
         }
+        let arcs: Vec<_> = expired
+            .iter()
+            .inspect(|n| info!("Expired session removed: {n}"))
+            .filter_map(|name| map.remove(name))
+            .collect();
+        (arcs, map.len())
+    }; // map lock released — cancellation runs without blocking other handlers
+
+    for sess_arc in to_cancel {
+        cancel_session(&mut *sess_arc.lock().await).await;
     }
 
-    if !to_remove.is_empty() {
-        info!("Cleaning {} expired sessions", to_remove.len());
-    }
-
-    for name in to_remove {
-        if let Some(sess_arc) = map.remove(&name) {
-            info!("Expired session removed: {}", name);
-            let mut sess = sess_arc.lock().await;
-            cancel_session(&mut sess).await;
-        }
-    }
-
-    if map.len() > 1000 {
-        warn!("Large number of active sessions: {}", map.len());
+    if remaining > 1000 {
+        warn!("Large number of active sessions: {remaining}");
     }
 }
 

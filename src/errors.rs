@@ -86,7 +86,7 @@ impl AppError {
             | Self::Internal(message) => message.clone(),
             Self::ReadOnly => "Server is running in read-only mode".to_string(),
             Self::DependencyMissing(tool) => {
-                format!("Optional dependency '{}' is not available in PATH", tool)
+                format!("Optional dependency '{tool}' is not available in PATH")
             }
         }
     }

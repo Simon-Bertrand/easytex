@@ -13,7 +13,7 @@ use serde::Deserialize;
 use std::path::{Path as FsPath, PathBuf};
 use tracing::{debug, info, warn};
 
-use crate::artifacts::{get_preview_paths, success_preview_by_run, valid_success_run};
+use crate::artifacts::{success_preview_by_run, valid_success_run};
 use crate::config::read_cfg;
 use crate::errors::AppError;
 use crate::state::AppState;
@@ -28,20 +28,27 @@ pub struct PdfQuery {
     pub run: Option<String>,
 }
 
-/// Resolves absolute preview PDF file paths.
+/// Resolves the PDF path for a given run, or the latest success (using session cache if available).
 async fn preview_pdf_path(
     project_dir: &FsPath,
     entrypoint: &str,
     run: Option<&str>,
+    cached_run: Option<&str>,
 ) -> Option<PathBuf> {
-    match run {
-        Some(run) => success_preview_by_run(project_dir, entrypoint, run)
+    if let Some(run) = run {
+        return success_preview_by_run(project_dir, entrypoint, run)
             .await
-            .map(|preview| preview.pdf_path),
-        None => get_preview_paths(project_dir, entrypoint)
-            .await
-            .map(|(pdf, _)| pdf),
+            .map(|p| p.pdf_path);
     }
+    // Try cached run id first to avoid a full directory scan.
+    if let Some(cached) = cached_run {
+        if let Some(p) = success_preview_by_run(project_dir, entrypoint, cached).await {
+            return Some(p.pdf_path);
+        }
+    }
+    crate::artifacts::latest_success_preview(project_dir, entrypoint)
+        .await
+        .map(|p| p.pdf_path)
 }
 
 /// `GET /pdf/:name` — serves the compiled preview PDF for a project.
@@ -58,11 +65,19 @@ pub async fn handle_pdf(
     debug!("PDF request for project: {}", name);
 
     let (cfg, _) = read_cfg(&st.root, &name).await;
-    let Some(path) = preview_pdf_path(&proj, &cfg.entrypoint, q.run.as_deref()).await else {
+    let cached_run = if q.run.is_none() {
+        let map = st.sessions.lock().await;
+        map.get(&name)
+            .and_then(|arc| arc.try_lock().ok())
+            .and_then(|sess| sess.last_success_run.clone())
+    } else {
+        None
+    };
+    let Some(path) = preview_pdf_path(&proj, &cfg.entrypoint, q.run.as_deref(), cached_run.as_deref()).await else {
         let map = st.sessions.lock().await;
         if let Some(sess_arc) = map.get(&name) {
             let sess = sess_arc.lock().await;
-            if sess.process.is_some() {
+            if sess.build.as_ref().is_some_and(|ctx| ctx.process.is_some()) {
                 debug!("PDF request deferred - build in progress for: {}", name);
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }

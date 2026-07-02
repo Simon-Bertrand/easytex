@@ -40,7 +40,7 @@ pub struct ProjectFileList {
 /// # Errors
 ///
 /// Returns `AppError::Forbidden` if validation checks fail or the file points outside the project root.
-pub fn resolve_project_file(
+pub async fn resolve_project_file(
     project_dir: &FsPath,
     relative_path: impl Into<String>,
 ) -> Result<ProjectFile, AppError> {
@@ -49,6 +49,7 @@ pub fn resolve_project_file(
         return Err(AppError::Forbidden("Invalid project file path".into()));
     }
     let absolute_path = safe_project_file(project_dir, &relative_path)
+        .await
         .ok_or_else(|| AppError::Forbidden("Project file is outside the project".into()))?;
     Ok(ProjectFile {
         relative_path,
@@ -104,8 +105,7 @@ pub async fn read_text_limited(path: &FsPath, max_bytes: usize) -> Result<String
         .await?;
     if content.len() > max_bytes {
         return Err(AppError::PayloadTooLarge(format!(
-            "File too large (max {} bytes)",
-            max_bytes
+            "File too large (max {max_bytes} bytes)"
         )));
     }
     Ok(content)
@@ -126,8 +126,7 @@ pub async fn write_text_limited(
 ) -> Result<(), AppError> {
     if content.len() > max_bytes {
         return Err(AppError::PayloadTooLarge(format!(
-            "File too large (max {} bytes)",
-            max_bytes
+            "File too large (max {max_bytes} bytes)"
         )));
     }
 

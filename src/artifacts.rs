@@ -63,7 +63,7 @@ pub async fn latest_success_preview(project_dir: &FsPath, entrypoint: &str) -> O
 pub async fn success_previews(project_dir: &FsPath, entrypoint: &str) -> Vec<PreviewInfo> {
     let build_dir = project_dir.join("build");
     let runs_dir = build_dir.join("runs");
-    let stem = entrypoint.replace(".tex", "");
+    let stem = entrypoint.strip_suffix(".tex").unwrap_or(entrypoint);
     let mut entries = match tokio::fs::read_dir(&runs_dir).await {
         Ok(entries) => entries,
         Err(_) => {
@@ -111,7 +111,7 @@ pub async fn success_preview_by_run(
     if !valid_success_run(run) {
         return None;
     }
-    let stem = entrypoint.replace(".tex", "");
+    let stem = entrypoint.strip_suffix(".tex").unwrap_or(entrypoint);
     let run_dir = project_dir.join("build").join("runs").join(run);
     preview_from_run(project_dir, &stem, run.to_string(), run_dir).await
 }
@@ -146,9 +146,11 @@ async fn preview_from_run(
     } else {
         synctex_path
     };
-    let built_at_ms = run_built_at_ms(&run)
-        .or_else(|| modified_at_ms(&pdf_path))
-        .unwrap_or(0);
+    let built_at_ms = if let Some(ms) = run_built_at_ms(&run) {
+        ms
+    } else {
+        modified_at_ms(&pdf_path).await.unwrap_or(0)
+    };
     Some(PreviewInfo {
         run,
         pdf_path,
@@ -175,7 +177,7 @@ async fn legacy_preview(
     };
     Some(PreviewInfo {
         run: "legacy".into(),
-        built_at_ms: modified_at_ms(&pdf_path).unwrap_or(0),
+        built_at_ms: modified_at_ms(&pdf_path).await.unwrap_or(0),
         pdf_path,
         synctex_path,
     })
@@ -200,9 +202,10 @@ fn run_built_at_ms(run: &str) -> Option<u64> {
     Some(u64::try_from(utc.timestamp_millis().max(0)).unwrap_or(0))
 }
 
-/// Standard file metadata lookup returning last modified time as epoch milliseconds.
-fn modified_at_ms(path: &FsPath) -> Option<u64> {
-    std::fs::metadata(path)
+/// Returns the last-modified time of a file as epoch milliseconds using async I/O.
+async fn modified_at_ms(path: &FsPath) -> Option<u64> {
+    tokio::fs::metadata(path)
+        .await
         .ok()?
         .modified()
         .ok()?

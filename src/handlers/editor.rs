@@ -171,7 +171,7 @@ pub async fn handle_synctex(
     else {
         return (StatusCode::NOT_FOUND, "PDF not found for SyncTeX").into_response();
     };
-    if !synctex_path.exists() {
+    if tokio::fs::metadata(&synctex_path).await.is_err() {
         return (
             StatusCode::NOT_FOUND,
             "SyncTeX data not found; rebuild the project",
@@ -183,7 +183,7 @@ pub async fn handle_synctex(
         "edit" => synctex_edit(&project.dir, &pdf_path, &query).await,
         "view" => {
             let entry = query.path.clone().unwrap_or_else(|| cfg.entrypoint.clone());
-            if safe_project_file(&project.dir, &entry).is_none() {
+            if safe_project_file(&project.dir, &entry).await.is_none() {
                 return StatusCode::FORBIDDEN.into_response();
             }
             synctex_view(&project.dir, &pdf_path, &cfg.entrypoint, query).await

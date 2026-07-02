@@ -562,7 +562,7 @@ async fn run_server(
         history_path,
         capabilities,
         frontend_assets,
-        cleanup_task: Arc::new(tokio::sync::Mutex::new(None)),
+        cleanup_task: Arc::new(std::sync::OnceLock::new()),
         shutdown: Arc::new(shutdown_tx),
     };
 
@@ -582,10 +582,7 @@ async fn run_server(
         }
     });
     // Store handle so we can abort the cleanup loop on shutdown.
-    {
-        let mut h = state.cleanup_task.lock().await;
-        *h = Some(cleanup_handle);
-    }
+    let _ = state.cleanup_task.set(cleanup_handle);
 
     let app = build_router(state.clone())
         .layer(middleware::from_fn(logging_middleware))
@@ -677,16 +674,9 @@ async fn shutdown_signal(state: AppState) {
         crate::state::cancel_session(&mut sess).await;
     }
     // Abort the periodic cleanup task if it's running to allow runtime to exit.
-    {
-        let mut guard = state.cleanup_task.lock().await;
-        if let Some(handle) = guard.take() {
-            info!("Aborting cleanup task");
-            handle.abort();
-            match tokio::time::timeout(Duration::from_secs(2), handle).await {
-                Ok(_) => info!("Cleanup task finished after abort"),
-                Err(_) => warn!("Cleanup task did not finish within timeout after abort"),
-            }
-        }
+    if let Some(handle) = state.cleanup_task.get() {
+        info!("Aborting cleanup task");
+        handle.abort();
     }
     // Wait briefly for background tasks to finish; if they don't, force exit.
     let graceful_wait = Duration::from_secs(3);
@@ -698,10 +688,9 @@ async fn shutdown_signal(state: AppState) {
                 let map = state.sessions.lock().await;
                 map.values().any(|sess_arc| {
                     if let Ok(sess) = sess_arc.try_lock() {
-                        sess.task.is_some()
-                            || sess.process.is_some()
+                        sess.build.is_some()
                             || sess.watcher_task.is_some()
-                            || sess._watcher.is_some()
+                            || sess.watcher.is_some()
                     } else {
                         // If we can't lock, assume active.
                         true
@@ -831,22 +820,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn test_safe_project_file() {
+    #[tokio::test]
+    async fn test_safe_project_file() {
         let root = std::env::temp_dir().join(format!("easytex-test-files-{}", std::process::id()));
         let _ = std::fs::create_dir_all(root.join("chapters"));
 
-        assert!(safe_project_file(&root, "main.tex").is_some());
-        assert!(safe_project_file(&root, "chapters/intro.tex").is_some());
-        assert!(safe_project_file(&root, "../main.tex").is_none());
-        assert!(safe_project_file(&root, "/tmp/main.tex").is_none());
-        assert!(safe_project_file(&root, ".env").is_none());
-        assert!(safe_project_file(&root, "build/generated.tex").is_none());
-        assert!(safe_project_file(&root, "build/output.sh").is_none());
-        assert!(safe_project_file(&root, r"chapters\intro.tex").is_none());
-        assert!(safe_project_file(&root, "C:/tmp/main.tex").is_none());
-        assert!(safe_project_file(&root, "main.tex:evil").is_none());
-        assert!(safe_project_file(&root, "//server/share/main.tex").is_none());
+        assert!(safe_project_file(&root, "main.tex").await.is_some());
+        assert!(safe_project_file(&root, "chapters/intro.tex").await.is_some());
+        assert!(safe_project_file(&root, "../main.tex").await.is_none());
+        assert!(safe_project_file(&root, "/tmp/main.tex").await.is_none());
+        assert!(safe_project_file(&root, ".env").await.is_none());
+        assert!(safe_project_file(&root, "build/generated.tex").await.is_none());
+        assert!(safe_project_file(&root, "build/output.sh").await.is_none());
+        assert!(safe_project_file(&root, r"chapters\intro.tex").await.is_none());
+        assert!(safe_project_file(&root, "C:/tmp/main.tex").await.is_none());
+        assert!(safe_project_file(&root, "main.tex:evil").await.is_none());
+        assert!(safe_project_file(&root, "//server/share/main.tex").await.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

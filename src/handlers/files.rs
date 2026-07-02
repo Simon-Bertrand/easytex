@@ -51,7 +51,7 @@ async fn project_file_path(
 ) -> Result<fs_safety::ProjectFile, AppError> {
     let (cfg, _) = read_cfg(&st.root, name).await;
     let relative_path = path.unwrap_or(cfg.entrypoint);
-    fs_safety::resolve_project_file(project_dir, relative_path)
+    fs_safety::resolve_project_file(project_dir, relative_path).await
 }
 
 /// `GET /api/file/:name` — reads a single project source file.
